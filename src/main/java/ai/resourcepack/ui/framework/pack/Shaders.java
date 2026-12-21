@@ -2358,7 +2358,10 @@ public final class Shaders {
                 vec3 right = vec3(ModelViewMat[0][0], ModelViewMat[1][0], ModelViewMat[2][0]);
                 vec3 look = -vec3(ModelViewMat[0][2], ModelViewMat[1][2], ModelViewMat[2][2]);
                 // Not asin(look.y): straight up or down a float of it is only good to a fiftieth of a degree.
-                return degrees(vec2(atan(right.z, right.x), atan(look.y, length(look.xz))));
+                vec2 turn = degrees(vec2(atan(right.z, right.x), atan(look.y, length(look.xz))));
+                // F5's view from the front turns the camera half round and its pitch over, and nothing says so. FreeMap
+                // brings its player back at 45 degrees, so past 120 it is that view and not a turn: undone here.
+                return abs(turn.x) > 120.0 ? vec2(turn.x - sign(turn.x) * 180.0, -turn.y) : turn;
             }
 
             // At [ndc], as deep as a point [ahead] blocks in front of the camera, whichever way the depth runs.
