@@ -144,11 +144,29 @@ public final class Pipeline {
     }
 
     /**
+     * Puts in [player]'s connection the handler that {@link #conceal}, {@link #hold} and {@link #hideParticles} work
+     * through, if it is not there. On the event loop, so it is in place before anything the caller sends after this
+     * (the loop runs tasks in order). False if they have no connection.
+     */
+    public boolean filter(Player player) {
+        Channel channel = nms.channel(player);
+        if (channel == null) return false;
+        Object handle = nms.handle(player);
+        channel.eventLoop().execute(() -> {
+            ChannelPipeline p = channel.pipeline();
+            if (ours(p.get(FILTER))) return;
+            Filter f = new Filter(player.getUniqueId(), handle);
+            if (install(p, FILTER, f)) filters.put(player.getUniqueId(), f);
+        });
+        return true;
+    }
+
+    /**
      * While [on], every abilities packet to [player] says they fly, cannot stop flying, and move at a speed of
      * nothing ({@link Nms#heldAbilities}), and every attributes packet for them a movement speed that cancels
      * flying's wider view ({@link Nms#heldAttributes}); the server keeps their real abilities and speed, and
      * sending those again (see {@link Nms#resendMovement}) after this is turned off puts them back. Needs the
-     * handler {@link #conceal} puts in.
+     * handler {@link #filter} puts in.
      */
     public void hold(Player player, boolean on) {
         if (on) held.put(player.getUniqueId(), new Held(player.getEntityId()));
@@ -277,16 +295,7 @@ public final class Pipeline {
     public void conceal(Player player, boolean on) {
         if (on) {
             concealed.add(player.getUniqueId());
-            Channel channel = nms.channel(player);
-            if (channel == null) return;
-            Object handle = nms.handle(player);
-            // On the event loop, so it is in place before the resend below is written (the loop runs tasks in order).
-            channel.eventLoop().execute(() -> {
-                ChannelPipeline p = channel.pipeline();
-                if (ours(p.get(FILTER))) return;
-                Filter f = new Filter(player.getUniqueId(), handle);
-                if (install(p, FILTER, f)) filters.put(player.getUniqueId(), f);
-            });
+            if (!filter(player)) return;
         } else if (!concealed.remove(player.getUniqueId())) {
             return;
         }

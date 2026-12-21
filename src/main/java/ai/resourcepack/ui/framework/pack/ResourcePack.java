@@ -558,6 +558,8 @@ public final class ResourcePack implements AutoCloseable {
                 e.put(core + "rendertype_text_background_see_through.vsh", Shaders.seeThroughVsh(false));
             }
             e.put(Shaders.Dialect.V26_2.overlay() + "/assets/minecraft/shaders/core/text_background.vsh", Shaders.textBackgroundVsh());
+            // FreeMap's plates (Shaders.freeMap); 26.2 has them in the file above, 26.3 in text.vsh.
+            e.put(Shaders.Dialect.V26_1.overlay() + "/assets/minecraft/shaders/core/rendertype_text_background.vsh", Shaders.textBackgroundVsh26_1());
             // 1.21.11 draws particles after it too (and reads its Globals where overlayChain(true) leaves them).
             e.put(Shaders.Dialect.V1_21_11.overlay() + "/assets/minecraft/shaders/core/particle.vsh", Shaders.particleVsh());
             // The pointer a seated player sees: one glyph per shape on a text display in front of the

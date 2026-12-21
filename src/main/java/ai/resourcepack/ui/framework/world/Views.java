@@ -86,6 +86,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -176,6 +177,8 @@ public final class Views implements Listener {
     private final MapSender sender;
     private final Palette palette;
     private final Map<UUID, ViewImpl> views = new ConcurrentHashMap<>();
+    /** Who {@link #markFreeMap} holds: never someone with a view open. */
+    private final Set<UUID> freeMaps = ConcurrentHashMap.newKeySet();
     /** The views still opening (not revealed): what {@link #progressed} looks at. */
     private final java.util.Set<ViewImpl> waiting = ConcurrentHashMap.newKeySet();
     private final NamespacedKey seatKey, returnKey, fovKey, stepKey, pointerKey;
@@ -452,6 +455,8 @@ public final class Views implements Listener {
 
     public View open(Player player, ViewContent content, ViewOptions options) {
         close(player, CloseReason.CLOSED);
+        // The view holds them its own way from here, and lets go of them itself.
+        releaseFreeMap(player);
         // A page's open began its trace already (Screens.open); any other view's begins here.
         OpenTrace.Open trace = OpenTrace.of(player.getUniqueId());
         if (OpenTrace.on() && (trace == null || trace.attached())) trace = OpenTrace.begin(player, "a view");
@@ -1217,6 +1222,53 @@ public final class Views implements Listener {
     }
 
     /**
+     * FreeMap's camera (see {@code Shaders.freeMap}): moves [player]'s own eye up or down to the nearest height that
+     * carries [level] (at most 1/16 of a block; x and z left alone) and holds them there as a view's player is held, but
+     * free to be moved about by whoever asked. Their rotation is untouched. False, with nothing changed, if they have a
+     * view open or neither height has room for them. Again with another level moves the eye to that level's height.
+     */
+    public boolean markFreeMap(Player player, int level) {
+        UUID id = player.getUniqueId();
+        if (!player.isOnline() || player.isDead() || views.containsKey(id)) return false;
+        double eye = player.getLocation().getY() + standingEyeHeight(player);
+        boolean held = freeMaps.contains(id);
+        if (held && Math.abs(eye - Shaders.freeMapEyes(eye, level)[0]) < 1e-7) return true;
+        Location feet = freeMapFeet(player, level);
+        if (feet == null || !pipeline.filter(player)) return false;
+        if (player.isInsideVehicle()) player.leaveVehicle();
+        player.setGliding(false);
+        // Off the ground first: a client standing on it stops flying as soon as it is told it flies.
+        nms.teleportKeepingRotation(player, feet.getX(), feet.getY(), feet.getZ());
+        if (!held) {
+            freeMaps.add(id);
+            hold(player);
+        }
+        return true;
+    }
+
+    /** Undoes {@link #markFreeMap}, leaving [player] where they are; nothing if they are not held by it. */
+    public void releaseFreeMap(Player player) {
+        if (freeMaps.remove(player.getUniqueId())) release(player);
+    }
+
+    /** Where [player]'s feet go for a FreeMap camera of [level]: the nearer of the two heights with room, or null. */
+    private static Location freeMapFeet(Player player, int level) {
+        Location at = player.getLocation();
+        World world = at.getWorld();
+        double eyeHeight = standingEyeHeight(player);
+        float scale = scaleOf(player);
+        double half = 0.6f * scale / 2.0f - 1e-7, height = 1.8f * scale, x = at.getX(), z = at.getZ();
+        for (double eye : Shaders.freeMapEyes(at.getY() + eyeHeight, level)) {
+            double feet = eye - eyeHeight;
+            if (feet < world.getMinHeight() || feet + height > world.getMaxHeight()) continue;
+            BoundingBox box = new BoundingBox(x - half, feet + 1e-7, z - half, x + half, feet + height - 1e-7, z + half);
+            if (Platform.collides(world, box) || touchesLava(world, box)) continue;
+            return new Location(world, x, feet, z);
+        }
+        return null;
+    }
+
+    /**
      * Holds [player] still for a client-placed pointer, where nothing they press moves their eye. Their
      * client is told they fly, at a flying and walking speed of nothing, and cannot stop (see
      * {@link Pipeline#hold}): with their feet in the air a player otherwise moves 0.02 a tick for each
@@ -1702,6 +1754,7 @@ public final class Views implements Listener {
         for (Player p : Bukkit.getOnlinePlayers()) {
             // Each on its own: one that fails must not leave everyone after them seated.
             try {
+                releaseFreeMap(p);
                 close(p, reason);
             } catch (RuntimeException | LinkageError e) {
                 plugin.getLogger().log(Level.SEVERE, "Could not close " + p.getName() + "'s view", e);
@@ -1933,21 +1986,24 @@ public final class Views implements Listener {
     @EventHandler(ignoreCancelled = true)
     public void onVelocity(PlayerVelocityEvent e) {
         ViewImpl v = views.get(e.getPlayer().getUniqueId());
-        if (v != null && v.clientPointer && v.revealed) e.setVelocity(new Vector());
+        if (v != null && v.clientPointer && v.revealed || freeMaps.contains(e.getPlayer().getUniqueId())) e.setVelocity(new Vector());
     }
 
     @EventHandler
     public void onWorld(PlayerChangedWorldEvent e) {
+        releaseFreeMap(e.getPlayer());
         close(e.getPlayer(), CloseReason.INTERRUPTED);
     }
 
     @EventHandler
     public void onDeath(PlayerDeathEvent e) {
+        releaseFreeMap(e.getEntity());
         close(e.getEntity(), CloseReason.INTERRUPTED);
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent e) {
+        releaseFreeMap(e.getPlayer());
         try {
             close(e.getPlayer(), CloseReason.INTERRUPTED);
         } finally {

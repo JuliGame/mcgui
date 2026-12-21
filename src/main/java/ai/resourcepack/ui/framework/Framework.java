@@ -5,12 +5,14 @@ import ai.resourcepack.ui.framework.platform.Platform;
 import ai.resourcepack.ui.framework.api.Canvas;
 import ai.resourcepack.ui.framework.api.CloseReason;
 import ai.resourcepack.ui.framework.api.Cpu;
+import ai.resourcepack.ui.framework.api.FreeMapCamera;
 import ai.resourcepack.ui.framework.api.UIFramework;
 import ai.resourcepack.ui.framework.api.View;
 import ai.resourcepack.ui.framework.api.ViewContent;
 import ai.resourcepack.ui.framework.api.ViewOptions;
 import ai.resourcepack.ui.framework.api.WallContent;
 import ai.resourcepack.ui.framework.api.WallScreen;
+import ai.resourcepack.ui.framework.net.ClientVersion;
 import ai.resourcepack.ui.framework.net.MapSender;
 import ai.resourcepack.ui.framework.net.Nms;
 import ai.resourcepack.ui.framework.net.Pipeline;
@@ -19,6 +21,7 @@ import ai.resourcepack.ui.framework.net.SharedCompression;
 import ai.resourcepack.ui.framework.pack.MergeCheck;
 import ai.resourcepack.ui.framework.pack.ForeignShaders;
 import ai.resourcepack.ui.framework.pack.ResourcePack;
+import ai.resourcepack.ui.framework.pack.Shaders;
 import ai.resourcepack.ui.framework.pack.SiblingShaders;
 import ai.resourcepack.ui.framework.pack.Siblings;
 import ai.resourcepack.ui.framework.render.Palette;
@@ -192,6 +195,29 @@ public final class Framework implements UIFramework, Listener {
             readUses(p);
         }
         UIFramework.Holder.set(this);
+        FreeMapCamera.backend(new FreeMapCamera.Backend() {
+            @Override
+            public boolean shadersReady(Player player) {
+                if (!hasPack(player) || pack.raising(player.getUniqueId())) return false;
+                Shaders.Dialect d = Shaders.Dialect.of(ClientVersion.protocol(player));
+                return d != null && d.compareTo(Shaders.Dialect.V26_1) >= 0;
+            }
+
+            @Override
+            public boolean viewOpen(Player player) {
+                return views.seated(player);
+            }
+
+            @Override
+            public boolean mark(Player player, int level) {
+                return views.markFreeMap(player, level);
+            }
+
+            @Override
+            public void release(Player player) {
+                views.releaseFreeMap(player);
+            }
+        });
         return true;
     }
 
@@ -285,6 +311,7 @@ public final class Framework implements UIFramework, Listener {
     /** Stops it: closes every view, takes down every wall, stops serving the pack. */
     public void disable() {
         UIFramework.Holder.set(null);
+        FreeMapCamera.backend(null);
         OpenTrace.stop();
         tasks.forEach(Tasks.Handle::cancel);
         tasks.clear();

@@ -101,6 +101,41 @@ public final class Shaders {
     public static final double FLAG_STEP = 1.0 / 16;
     public static final double FLAG_PHASE = 3.0 / 128;
 
+    // ---- FreeMap: a map lying under the player's eye that the client itself pans as they look round (see freeMap) ----
+
+    /**
+     * A FreeMap camera's height is k/16 + (FREEMAP_FIRST + 2 × level) / 4096 of a block, its x and z anything: an odd
+     * number of 4096ths, between a page's camera ({@link #FLAG_PHASE}, 96/4096) and the next sixteenth, so neither is
+     * ever taken for the other. The level is how far the map moves for a turn.
+     */
+    public static final int FREEMAP_LEVELS = 64, FREEMAP_FIRST = 113;
+    /** NDC over the projection's scale that one GUI pixel of FreeMap's 360 is at its 70 degree view: 2 tan(35°) / 360. */
+    private static final double FREEMAP_PIXEL = 2 * Math.tan(Math.toRadians(35)) / 360;
+    /** The GUI height FreeMap lays its HUD out for, whatever the client's GUI scale, and that HUD's pixels per block. */
+    private static final int FREEMAP_GUI_HEIGHT = 360, FREEMAP_PIXELS = 4096;
+    /** What a map text's layer (blue - 240) is drawn in: tiles, pins, plate text, zone, closed zone, note, two free. */
+    static final int[] FREEMAP_INKS = {0xffffff, 0xffffff, 0xfbf9e5, 0xffec92, 0xc9c4d6, 0xfbf9e5, 0xffffff, 0xffffff};
+    /** What a HUD text's colour (blue - 224) is drawn in: FreeMap's ScreenHud.PALETTE, in its order; the rest are free. */
+    static final int[] FREEMAP_HUD = {
+            0xffffff, 0xfbf9e5, 0xffec92, 0xb9a48c, 0xc9c4d6, 0xe2604a, 0x000000, 0x0000aa,
+            0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xffaa00, 0xaaaaaa, 0x555555, 0x5555ff,
+            0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff, 0xffffff, 0xffffff,
+            0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff};
+
+    /** How far over a sixteenth of a block the height of a FreeMap camera of [level] is, in blocks. */
+    public static double freeMapPhase(int level) {
+        if (level < 0 || level >= FREEMAP_LEVELS) throw new IllegalArgumentException("No FreeMap level " + level);
+        return (FREEMAP_FIRST + 2 * level) / 4096.0;
+    }
+
+    /** The two heights either side of [v] that carry FreeMap's [level], the nearer first. */
+    public static double[] freeMapEyes(double v, int level) {
+        double phase = freeMapPhase(level);
+        double below = Math.floor((v - phase) / FLAG_STEP) * FLAG_STEP + phase;
+        double above = below + FLAG_STEP;
+        return v - below <= above - v ? new double[]{below, above} : new double[]{above, below};
+    }
+
     /**
      * The red of a seated player's pointer, which is text: the text shader draws text of this red in
      * front of the world, in white, and reads its green and blue as the view's columns and rows so it
@@ -372,6 +407,12 @@ public final class Shaders {
             vec2 mcb_gui_size() { return vec2(2.0 / abs(ProjMat[0][0]), 2.0 / abs(ProjMat[1][1])); }
             // Reversed depth (near 1, far 0) has ProjMat[2][2] near 0; OpenGL's classic has it near -1.
             float mcb_reversed() { return ProjMat[2][2] > -0.5 ? 1.0 : 0.0; }
+            // FreeMap's camera (Shaders.FREEMAP_FIRST): the level its height carries, 0 to 63, or -1 for any other camera.
+            int fm_mark() {
+                float t = fract(-CameraOffset.y * @STEPS@) * 128.0 - @FMFIRST@;
+                float n = round(t);
+                return abs(t - n) < 1.0 / 512.0 && n >= 0.0 && n < @FMLEVELS@ ? int(n) : -1;
+            }
             """;
 
     /** Fragment side: rectangles in GUI pixels. */
@@ -390,7 +431,9 @@ public final class Shaders {
 
     private static String helpers(String src) {
         return src.replace("@STEPS@", String.format(Locale.ROOT, "%.1f", 1 / FLAG_STEP))
-                .replace("@FRACTION@", f6(FLAG_PHASE / FLAG_STEP));
+                .replace("@FRACTION@", f6(FLAG_PHASE / FLAG_STEP))
+                .replace("@FMFIRST@", String.format(Locale.ROOT, "%.1f", FREEMAP_FIRST / 2.0))
+                .replace("@FMLEVELS@", FREEMAP_LEVELS + ".0");
     }
 
     // ---------------------------------------------------------------- merge markers
@@ -867,6 +910,7 @@ public final class Shaders {
         String gui = d.presplit() ? "    if (mcb_gui()) {\n" : "#ifdef IS_GUI\n";
         String world = d.presplit() ? "    } else {\n" : "#else\n";
         String end = d.presplit() ? "    }\n" : "#endif\n";
+        boolean freeMap = d.compareTo(Dialect.V26_1) >= 0;
         String epilogue = helpers(VERTEX_HELPERS) + FRAGMENT_HELPERS + decoderCore(palette)
                 + (d.presplit() ? "\nbool mcb_gui() { return ProjMat[3][3] == 1.0; }\n" : "")
                 + VERTEX_VIEW.replace("@GRAY@", d.presplit() ? "" : "#ifndef IS_GRAYSCALE\n")
@@ -875,7 +919,10 @@ public final class Shaders {
                         .replace("@ENDSEE@", d.presplit() ? "" : "#endif\n")
                         // Before 26.2 see-through text has shaders of its own (seeThroughVsh), never this one.
                         .replace("@SEEBODY@", d.presplit() ? "" : "    if (mcbSeated > 0.5 && mcbPointer == 0) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);\n")
-                + "\nvoid main() {\n    " + VERTEX_BASE + "();\n" + gui + "    mcb_gui_vertex();\n" + world + "    mcb_world_vertex();\n" + end + "}\n";
+                // FreeMap is for 26.1 and later. After ours: a text with its mark is its alone.
+                + (freeMap ? freeMap(true, d == Dialect.V26_3) : "")
+                + "\nvoid main() {\n    " + VERTEX_BASE + "();\n" + gui + "    mcb_gui_vertex();\n" + world + "    mcb_world_vertex();\n"
+                + (freeMap ? "    fm_world_vertex();\n" : "") + end + "}\n";
         epilogue = epilogue.replace("@PR@", String.valueOf(POINTER_RED)).replace("@PC@", String.valueOf(CLIENT_POINTER_RED))
                 .replace("@NOTICE@", (NOTICE_RGB >> 16) + ", " + (NOTICE_RGB >> 8 & 255) + ", " + (NOTICE_RGB & 255) + ", " + NOTICE_ALPHA)
                 .replace("@SIGTILE@", SIGNATURE_TILE + ".0")
@@ -2282,7 +2329,113 @@ public final class Shaders {
                 """, Dialect.V26_1);
     }
 
-    /** 26.2's {@code text_background.vsh}, its see-through variant drawing nothing for a seated camera (see {@link #seeThroughVsh}). */
+    /**
+     * FreeMap's branch of the world's text and text background: a map in miniature lying flat under the player's eye
+     * ({@code -4 < Position.y < 0}) is drawn from straight above, north up, whatever way they look, and moved over the
+     * screen by how far they have turned from north and level; what lies just over the eye ({@code 0 < Position.y < 0.05})
+     * is its HUD, at fixed places on the screen. Only what carries FreeMap's marks is touched, and it is drawn only for a
+     * camera marked for {@code fm_mark}: for any other it is behind the far plane, never loose in the world.
+     *
+     * <p>The marks: a map's text is 255, 251, 240 + layer and a HUD's 255, 250, 224 + colour, both at opacity 253; a
+     * background has alpha 251 and the low three bits of its red and green 5 and 2 (blue's are its layer, for the server).
+     * [text]: whether this shader draws text; [back]: whether it draws backgrounds (26.3's text shader draws both).
+     */
+    private static String freeMap(boolean text, boolean back) {
+        return ("""
+
+            // ---- FreeMap ----
+            uint fm_ink(uint i) {
+            @INKS@
+            }
+            uint fm_hud_ink(uint i) {
+            @HUDINKS@
+            }
+            vec3 fm_rgb(uint c) { return vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0; }
+
+            // How far the camera has turned from north and level, in degrees: right and up are positive. The yaw is read
+            // from the camera's right, which looking straight down leaves alone. ModelViewMat is the camera's rotation.
+            vec2 fm_turn() {
+                vec3 right = vec3(ModelViewMat[0][0], ModelViewMat[1][0], ModelViewMat[2][0]);
+                vec3 look = -vec3(ModelViewMat[0][2], ModelViewMat[1][2], ModelViewMat[2][2]);
+                // Not asin(look.y): straight up or down a float of it is only good to a fiftieth of a degree.
+                return degrees(vec2(atan(right.z, right.x), atan(look.y, length(look.xz))));
+            }
+
+            // At [ndc], as deep as a point [ahead] blocks in front of the camera, whichever way the depth runs.
+            vec4 fm_at(vec2 ndc, float ahead) {
+                vec4 c = ProjMat * vec4(0.0, 0.0, -ahead, 1.0);
+                return vec4(ndc * c.w, c.z, c.w);
+            }
+
+            void fm_world_vertex() {
+                ivec4 c = ivec4(round(Color * 255.0));
+                bool isMap = @TEXT@ && c.a == 253 && c.r == 255 && c.g == 251 && c.b >= 240 && c.b < 248;
+                bool isHud = @TEXT@ && c.a == 253 && c.r == 255 && c.g == 250 && c.b >= 224;
+                bool isBack = @BACK@ && c.a == 251 && (c.r & 7) == 5 && (c.g & 7) == 2;
+                if (!isMap && !isHud && !isBack) return;
+                int level = fm_mark();
+                float down = -Position.y;
+                bool drawn = level >= 0 && ProjMat[3][3] == 0.0 && abs(Position.x) < 64.0 && abs(Position.z) < 64.0;
+                vec2 scale = vec2(ProjMat[0][0], ProjMat[1][1]);
+                if (drawn && !isHud && down > 0.0 && down < 4.0) {
+                    vec2 ndc = scale * vec2(Position.x, -Position.z) / down;
+                    ndc -= scale * fm_turn() * (2.2 * exp2((float(level) - 32.0) / 8.0) * @FMPIXEL@);
+                    // In a thin slice at the near plane, the nearer the eye the nearer: over the world, its layers in order.
+                    gl_Position = fm_at(ndc, mix(0.0501, 0.1, clamp((log2(down) + 12.0) / 14.0, 0.0, 1.0)));
+                } else if (drawn && !isMap && down < 0.0 && down > -0.05) {
+                    // The HUD: before the whole map, its texts before its plates, the higher before the lower.
+                    vec2 ndc = vec2(Position.x * scale.x / scale.y, -Position.z) * @FMHUD@;
+                    gl_Position = fm_at(ndc, (isBack ? 0.05008 : 0.05004) + down * 0.0004);
+                } else {
+                    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+                }
+                // Its own colour, whatever the light: a text's by its layer or its place in the HUD's palette.
+                uint ink = isHud ? fm_hud_ink(uint(c.b) & 31u) : fm_ink(uint(c.b) & 7u);
+                vertexColor = vec4(isBack ? Color.rgb : fm_rgb(ink), 1.0);
+            }
+            """).replace("@INKS@", selectTree(FREEMAP_INKS)).replace("@HUDINKS@", selectTree(FREEMAP_HUD))
+                .replace("@TEXT@", String.valueOf(text)).replace("@BACK@", String.valueOf(back))
+                .replace("@FMPIXEL@", String.format(Locale.ROOT, "%.9f", FREEMAP_PIXEL))
+                .replace("@FMHUD@", String.format(Locale.ROOT, "%.6f", 2.0 * FREEMAP_PIXELS / FREEMAP_GUI_HEIGHT));
+    }
+
+    /**
+     * 26.1's {@code rendertype_text_background.vsh}: the game's own with FreeMap's branch (see {@link #freeMap}). From 26.2
+     * it is {@link #textBackgroundVsh}, and 26.3's backgrounds are drawn by the text shader.
+     */
+    public static String textBackgroundVsh26_1() {
+        return emit("""
+                #version 330
+
+                #moj_import <minecraft:fog.glsl>
+                #moj_import <minecraft:dynamictransforms.glsl>
+                #moj_import <minecraft:projection.glsl>
+                #moj_import <minecraft:sample_lightmap.glsl>
+                #moj_import <minecraft:globals.glsl>
+
+                in vec3 Position;
+                in vec4 Color;
+                in ivec2 UV2;
+
+                uniform sampler2D Sampler2;
+
+                out float sphericalVertexDistance;
+                out float cylindricalVertexDistance;
+                out vec4 vertexColor;
+                """ + helpers(VERTEX_HELPERS) + freeMap(false, true) + """
+
+                void main() {
+                    gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
+
+                    sphericalVertexDistance = fog_spherical_distance(Position);
+                    cylindricalVertexDistance = fog_cylindrical_distance(Position);
+                    vertexColor = Color * sample_lightmap(Sampler2, UV2);
+                    fm_world_vertex();
+                }
+                """, Dialect.V26_1);
+    }
+
+    /** 26.2's {@code text_background.vsh}, its see-through variant drawing nothing for a seated camera (see {@link #seeThroughVsh}), the other with {@link #freeMap}'s branch. */
     public static String textBackgroundVsh() {
         return emit("""
                 #version 330
@@ -2306,7 +2459,7 @@ public final class Shaders {
                 #endif
 
                 out vec4 vertexColor;
-                """ + helpers(VERTEX_HELPERS) + SEE_THROUGH_HIDDEN + """
+                """ + helpers(VERTEX_HELPERS) + SEE_THROUGH_HIDDEN + freeMap(false, true) + """
 
                 void main() {
                     gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
@@ -2315,6 +2468,7 @@ public final class Shaders {
                     sphericalVertexDistance = fog_spherical_distance(Position);
                     cylindricalVertexDistance = fog_cylindrical_distance(Position);
                     vertexColor = Color * sample_lightmap(Sampler2, UV2);
+                    fm_world_vertex();
                 #else
                     if (mcb_hidden_see_through()) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
                     vertexColor = Color;

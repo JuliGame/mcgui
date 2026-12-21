@@ -414,6 +414,8 @@ class ShadersTest {
             java.nio.file.Files.writeString(out.resolve("text.fsh"), Shaders.textFsh(d, PALETTE));
             java.nio.file.Files.writeString(out.resolve("position_tex_color.vsh"), Shaders.positionTexColorVsh(d));
             java.nio.file.Files.writeString(out.resolve("position_tex_color.fsh"), Shaders.positionTexColorFsh(d));
+            if (d == Shaders.Dialect.V26_1) java.nio.file.Files.writeString(out.resolve("rendertype_text_background.vsh"), Shaders.textBackgroundVsh26_1());
+            if (d == Shaders.Dialect.V26_2) java.nio.file.Files.writeString(out.resolve("text_background.vsh"), Shaders.textBackgroundVsh());
         }
     }
 }
