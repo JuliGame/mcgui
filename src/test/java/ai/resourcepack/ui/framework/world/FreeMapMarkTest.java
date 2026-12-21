@@ -28,6 +28,12 @@ class FreeMapMarkTest {
         return Math.abs(t - n) < 1f / 512f && n >= 0f && n < 64f ? (int) n : -1;
     }
 
+    /** fm_hud_now's test: the same mark, twice as tight (what hides the HUD). */
+    private static boolean hud(double y) {
+        float t = fract(seen(y) * 16f) * 128f - 56.5f, n = (float) Math.rint(t);
+        return Math.abs(t - n) < 1f / 1024f && n >= 0f && n < 64f;
+    }
+
     private static boolean near(float v, float t) {
         return Math.abs(v - t) < 0.0001f;
     }
@@ -61,6 +67,30 @@ class FreeMapMarkTest {
                 "abs(t - n) < 1.0 / 512.0 && n >= 0.0 && n < 64.0 ? int(n) : -1"}) {
             assertTrue(s.contains(part), "the shader no longer has: " + part);
         }
+        String hud = Shaders.positionTexColorVsh(Shaders.Dialect.V26_1);
+        for (String part : new String[]{"abs(t - n) < 1.0 / 1024.0 && n >= 0.0 && n < 64.0 ? 1.0 : 0.0", "max(mcb_seated_now(), fm_hud_now())"}) {
+            assertTrue(hud.contains(part), "position_tex_color no longer has: " + part);
+        }
+        assertFalse(Shaders.positionTexColorVsh(Shaders.Dialect.V1_21_11).contains("max(mcb_seated_now(), fm_hud_now())"),
+                "1.21.11 has no FreeMap camera to hide the HUD for");
+    }
+
+    /** A FreeMap camera hides the HUD by its height alone: a fall passes every height, so few may pass for one. */
+    @Test
+    void aFallRarelyHidesTheHud() {
+        Random r = new Random(9);
+        int hidden = 0;
+        for (int i = 0; i < TRIES; i++) if (hud(r.nextDouble() * 4464 - 2032)) hidden++;
+        assertTrue(hidden < TRIES / 800, hidden + " of " + TRIES + " heights hide the HUD");
+    }
+
+    @Test
+    void aPlayerStandingStillKeepsTheHud() {
+        for (int k = 0; k < 16; k++) {
+            for (double height : new double[]{1.62f, 1.27f, 0.4f, 0.2f}) {
+                assertFalse(hud(64 + k / 16.0 + height), "standing " + k + "/16 up, eye " + height);
+            }
+        }
     }
 
     @Test
@@ -75,7 +105,11 @@ class FreeMapMarkTest {
             for (double marked : two) {
                 // The client adds its eye height, a float its camera eases to within a couple of ulps, to the feet.
                 double feet = marked - (double) eye;
-                for (int u = -2; u <= 2; u++) assertEquals(level, mark(feet + (double) (eye + u * Math.ulp(eye))), "eye at " + marked);
+                for (int u = -2; u <= 2; u++) {
+                    double at = feet + (double) (eye + u * Math.ulp(eye));
+                    assertEquals(level, mark(at), "eye at " + marked);
+                    assertTrue(hud(at), "the HUD stays on with the eye at " + marked);
+                }
                 assertFalse(flag(seen(marked)) || grid(seen(marked)), "on MC GUI's flag or grid: " + marked);
             }
             // x and z are free: on our phase, on our grid, anywhere in the world.

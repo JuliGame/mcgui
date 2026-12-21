@@ -413,6 +413,14 @@ public final class Shaders {
                 float n = round(t);
                 return abs(t - n) < 1.0 / 512.0 && n >= 0.0 && n < @FMLEVELS@ ? int(n) : -1;
             }
+            // The HUD hides for FreeMap's camera too, told apart twice as tight: a jump passes every height, and at
+            // fm_mark's width the hotbar would blink for a frame now and then. GUI draws only, like mcb_seated_now.
+            float fm_hud_now() {
+                if (ProjMat[3][3] != 1.0) return 0.0;
+                float t = fract(-CameraOffset.y * @STEPS@) * 128.0 - @FMFIRST@;
+                float n = round(t);
+                return abs(t - n) < 1.0 / 1024.0 && n >= 0.0 && n < @FMLEVELS@ ? 1.0 : 0.0;
+            }
             """;
 
     /** Fragment side: rectangles in GUI pixels. */
@@ -816,7 +824,7 @@ public final class Shaders {
                     vertexColor = Color;
                     mcbPos = (ModelViewMat * vec4(Position, 1.0)).xy;
                     mcbSize = mcb_gui_size();
-                    mcbSeated = mcb_seated_now();
+                    mcbSeated = @HUDHIDE@;
                     // The game's screen effects (ScreenEffectRenderer: the inside-a-block, underwater and fire overlays) are
                     // the only draws here in perspective within two blocks of the eye. They follow the player, not the
                     // camera, and a view's player can be held inside a wall (Views: the seat behind a camera with no room
@@ -825,7 +833,15 @@ public final class Shaders {
                         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                     }
                 }
-                """, d);
+                """.replace("@HUDHIDE@", hudHidden(d)), d);
+    }
+
+    /**
+     * GLSL for "the HUD is hidden now" in a GUI draw: seated in one of our views, or, from 26.1 (FreeMap's shaders), on a
+     * FreeMap camera; 1.21.11 never has one, so it does not take the risk of a stray height.
+     */
+    static String hudHidden(Dialect d) {
+        return d.compareTo(Dialect.V26_1) >= 0 ? "max(mcb_seated_now(), fm_hud_now())" : "mcb_seated_now()";
     }
 
     public static String positionTexColorFsh(Dialect d) {
@@ -917,6 +933,7 @@ public final class Shaders {
                         .replace("@ENDGRAY@", d.presplit() ? "" : "#endif\n")
                         .replace("@SEE@", d.presplit() ? "" : "#ifdef IS_SEE_THROUGH\n")
                         .replace("@ENDSEE@", d.presplit() ? "" : "#endif\n")
+                        .replace("@HUDHIDE@", hudHidden(d))
                         // Before 26.2 see-through text has shaders of its own (seeThroughVsh), never this one.
                         .replace("@SEEBODY@", d.presplit() ? "" : "    if (mcbSeated > 0.5 && mcbPointer == 0) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);\n")
                 // FreeMap is for 26.1 and later. After ours: a text with its mark is its alone.
@@ -1044,7 +1061,7 @@ public final class Shaders {
 
             // GUI text: the XP level over the hotbar is hidden while seated, like the rest of the HUD (position_tex_color).
             void mcb_gui_vertex() {
-                if (mcb_seated_now() > 0.5) {
+                if (@HUDHIDE@ > 0.5) {
                     vec2 mcbPos = (ModelViewMat * vec4(Position, 1.0)).xy;
                     vec2 mcbSize = mcb_gui_size();
                     float cx = floor(mcbSize.x / 2.0);
