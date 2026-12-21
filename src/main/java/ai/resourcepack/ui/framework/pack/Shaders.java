@@ -2386,8 +2386,11 @@ public final class Shaders {
                     // In a thin slice at the near plane, the nearer the eye the nearer: over the world, its layers in order.
                     gl_Position = fm_at(ndc, mix(0.0501, 0.1, clamp((log2(down) + 12.0) / 14.0, 0.0, 1.0)));
                 } else if (drawn && !isMap && down < 0.0 && down > -0.05) {
-                    // The HUD: before the whole map, its texts before its plates, the higher before the lower.
-                    vec2 ndc = vec2(Position.x * scale.x / scale.y, -Position.z) * @FMHUD@;
+                    // The HUD: before the whole map, its texts before its plates, the higher before the lower. Its pixels
+                    // are where the vertex lies inside its block (FreeMap spawns the HUD in the middle of one), not how
+                    // far it is from the eye: the recentres move the eye and must not move the HUD.
+                    vec2 hud = fract(Position.xz - CameraOffset.xz) - 0.5;
+                    vec2 ndc = vec2(hud.x * scale.x / scale.y, -hud.y) * @FMHUD@;
                     gl_Position = fm_at(ndc, (isBack ? 0.05008 : 0.05004) + down * 0.0004);
                 } else {
                     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
