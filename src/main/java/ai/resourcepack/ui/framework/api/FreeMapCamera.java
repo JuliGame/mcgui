@@ -20,6 +20,12 @@ public final class FreeMapCamera {
         boolean mark(Player player, int level);
 
         void release(Player player);
+
+        /** See {@link FreeMapCamera#hideHud}. A backend without it hides nothing. */
+        default void hideHud(Player player, boolean scoreboard, boolean bossBars, boolean actionBar) { }
+
+        /** See {@link FreeMapCamera#showHud}. */
+        default void showHud(Player player) { }
     }
 
     private static volatile Backend backend;
@@ -56,6 +62,23 @@ public final class FreeMapCamera {
         if (level < 0 || level > 63) throw new IllegalArgumentException("level must be 0 to 63: " + level);
         Backend b = backend;
         return b != null && b.mark(player, level);
+    }
+
+    /**
+     * While [player]'s map is open, hides from them the sidebar scoreboard, boss bars and/or action bar other plugins
+     * draw, by packets in their own connection (as a view does, {@link HudParts}): what the server sends meanwhile is kept
+     * and {@link #showHud} sends it. Works with either way of showing the map, camera or not. Nothing while one of MC GUI's
+     * views is open (the view hides its own); added within version 1, so look it up as optional.
+     */
+    public static void hideHud(Player player, boolean scoreboard, boolean bossBars, boolean actionBar) {
+        Backend b = backend;
+        if (b != null) b.hideHud(player, scoreboard, bossBars, actionBar);
+    }
+
+    /** Ends {@link #hideHud}: what was kept is sent. Nothing if nothing is hidden or one of MC GUI's views is open. */
+    public static void showHud(Player player) {
+        Backend b = backend;
+        if (b != null) b.showHud(player);
     }
 
     /** Lets go of [player], who is <b>not</b> moved: putting them back is the caller's. Nothing if they are not held. */

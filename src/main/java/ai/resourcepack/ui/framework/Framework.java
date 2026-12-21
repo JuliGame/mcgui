@@ -6,6 +6,7 @@ import ai.resourcepack.ui.framework.api.Canvas;
 import ai.resourcepack.ui.framework.api.CloseReason;
 import ai.resourcepack.ui.framework.api.Cpu;
 import ai.resourcepack.ui.framework.api.FreeMapCamera;
+import ai.resourcepack.ui.framework.api.HudParts;
 import ai.resourcepack.ui.framework.api.UIFramework;
 import ai.resourcepack.ui.framework.api.View;
 import ai.resourcepack.ui.framework.api.ViewContent;
@@ -216,6 +217,16 @@ public final class Framework implements UIFramework, Listener {
             @Override
             public void release(Player player) {
                 views.releaseFreeMap(player);
+            }
+
+            @Override
+            public void hideHud(Player player, boolean scoreboard, boolean bossBars, boolean actionBar) {
+                if (!views.seated(player)) pipeline.hideHud(player, new HudParts(scoreboard, bossBars, actionBar));
+            }
+
+            @Override
+            public void showHud(Player player) {
+                if (!views.seated(player)) pipeline.showHud(player);
             }
         });
         return true;
