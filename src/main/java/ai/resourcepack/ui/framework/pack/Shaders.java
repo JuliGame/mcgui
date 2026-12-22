@@ -937,7 +937,7 @@ public final class Shaders {
                         // Before 26.2 see-through text has shaders of its own (seeThroughVsh), never this one.
                         .replace("@SEEBODY@", d.presplit() ? "" : "    if (mcbSeated > 0.5 && mcbPointer == 0) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);\n")
                 // FreeMap is for 26.1 and later. After ours: a text with its mark is its alone.
-                + (freeMap ? freeMap(true, d == Dialect.V26_3) : "")
+                + (freeMap ? freeMap(true) : "")
                 + "\nvoid main() {\n    " + VERTEX_BASE + "();\n" + gui + "    mcb_gui_vertex();\n" + world + "    mcb_world_vertex();\n"
                 + (freeMap ? "    fm_world_vertex();\n" : "") + end + "}\n";
         epilogue = epilogue.replace("@PR@", String.valueOf(POINTER_RED)).replace("@PC@", String.valueOf(CLIENT_POINTER_RED))
@@ -2354,10 +2354,11 @@ public final class Shaders {
      * camera marked for {@code fm_mark}: for any other it is behind the far plane, never loose in the world.
      *
      * <p>The marks: a map's text is 255, 251, 240 + layer and a HUD's 255, 250, 224 + colour, both at opacity 253; a
-     * background has alpha 251 and the low three bits of its red and green 5 and 2 (blue's are its layer, for the server).
-     * [text]: whether this shader draws text; [back]: whether it draws backgrounds (26.3's text shader draws both).
+     * background has alpha 251 and the low three bits of its red and green 5 and 2, and blue's are its layer (for the
+     * server). Text with a background's marks is drawn like one, in its own colour: the borders painted on the map.
+     * [text]: whether this shader draws text (26.3's draws backgrounds too).
      */
-    private static String freeMap(boolean text, boolean back) {
+    private static String freeMap(boolean text) {
         return ("""
 
             // ---- FreeMap ----
@@ -2391,7 +2392,7 @@ public final class Shaders {
                 ivec4 c = ivec4(round(Color * 255.0));
                 bool isMap = @TEXT@ && c.a == 253 && c.r == 255 && c.g == 251 && c.b >= 240 && c.b < 248;
                 bool isHud = @TEXT@ && c.a == 253 && c.r == 255 && c.g == 250 && c.b >= 224;
-                bool isBack = @BACK@ && c.a == 251 && (c.r & 7) == 5 && (c.g & 7) == 2;
+                bool isBack = c.a == 251 && (c.r & 7) == 5 && (c.g & 7) == 2;
                 if (!isMap && !isHud && !isBack) return;
                 int level = fm_mark();
                 float down = -Position.y;
@@ -2417,7 +2418,7 @@ public final class Shaders {
                 vertexColor = vec4(isBack ? Color.rgb : fm_rgb(ink), 1.0);
             }
             """).replace("@INKS@", selectTree(FREEMAP_INKS)).replace("@HUDINKS@", selectTree(FREEMAP_HUD))
-                .replace("@TEXT@", String.valueOf(text)).replace("@BACK@", String.valueOf(back))
+                .replace("@TEXT@", String.valueOf(text))
                 .replace("@FMPIXEL@", String.format(Locale.ROOT, "%.9f", FREEMAP_PIXEL))
                 .replace("@FMHUD@", String.format(Locale.ROOT, "%.6f", 2.0 * FREEMAP_PIXELS / FREEMAP_GUI_HEIGHT));
     }
@@ -2445,7 +2446,7 @@ public final class Shaders {
                 out float sphericalVertexDistance;
                 out float cylindricalVertexDistance;
                 out vec4 vertexColor;
-                """ + helpers(VERTEX_HELPERS) + freeMap(false, true) + """
+                """ + helpers(VERTEX_HELPERS) + freeMap(false) + """
 
                 void main() {
                     gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
@@ -2482,7 +2483,7 @@ public final class Shaders {
                 #endif
 
                 out vec4 vertexColor;
-                """ + helpers(VERTEX_HELPERS) + SEE_THROUGH_HIDDEN + freeMap(false, true) + """
+                """ + helpers(VERTEX_HELPERS) + SEE_THROUGH_HIDDEN + freeMap(false) + """
 
                 void main() {
                     gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
