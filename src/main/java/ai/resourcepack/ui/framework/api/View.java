@@ -38,6 +38,22 @@ public interface View {
         return null;
     }
 
+    /**
+     * For an {@link AimContent}: shows [scene], sending only what differs. One of another map takes the place of the one
+     * shown, its aim in its middle until {@link #aimAt}. False if the resource pack has not that map. Server thread.
+     */
+    default boolean scene(AimContent.Scene scene) {
+        return false;
+    }
+
+    /** For an {@link AimContent}: what hangs beside the spot aimed at. Null for any other. */
+    default AimCards cards() {
+        return null;
+    }
+
+    /** For an {@link AimContent}: turns the player so that they aim at spot [spot]. */
+    default void aimAt(int spot) {}
+
     boolean open();
 
     void close();

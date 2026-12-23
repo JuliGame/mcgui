@@ -9,6 +9,8 @@ import ai.resourcepack.ui.framework.api.FreeMapCamera;
 import ai.resourcepack.ui.framework.api.HudParts;
 import ai.resourcepack.ui.framework.api.UIFramework;
 import ai.resourcepack.ui.framework.api.View;
+import ai.resourcepack.ui.framework.api.AimContent;
+import ai.resourcepack.ui.framework.api.AimMap;
 import ai.resourcepack.ui.framework.api.ViewContent;
 import ai.resourcepack.ui.framework.api.ViewOptions;
 import ai.resourcepack.ui.framework.api.WallContent;
@@ -19,6 +21,7 @@ import ai.resourcepack.ui.framework.net.Nms;
 import ai.resourcepack.ui.framework.net.Pipeline;
 import ai.resourcepack.ui.framework.net.ServerWire;
 import ai.resourcepack.ui.framework.net.SharedCompression;
+import ai.resourcepack.ui.framework.pack.Aims;
 import ai.resourcepack.ui.framework.pack.MergeCheck;
 import ai.resourcepack.ui.framework.pack.ForeignShaders;
 import ai.resourcepack.ui.framework.pack.ResourcePack;
@@ -166,7 +169,7 @@ public final class Framework implements UIFramework, Listener {
             // whenever their pack changes on disk.
             if (pack.mergedElsewhere()) {
                 // Only the pack plugins this server has: another's zip left on disk (Oraxen's after a move to Nexo) is nobody's.
-                MergeCheck check = new MergeCheck(plugin.getDataFolder().toPath().toAbsolutePath().getParent(), pack.bytes, plugin.getLogger(),
+                MergeCheck check = mergeCheck = new MergeCheck(plugin.getDataFolder().toPath().toAbsolutePath().getParent(), pack.bytes, plugin.getLogger(),
                         name -> Bukkit.getPluginManager().getPlugin(name) != null);
                 tasks.add(Threads.asyncTimer(plugin, check::run, 20 * 10, 20 * 30));
             }
@@ -430,8 +433,38 @@ public final class Framework implements UIFramework, Listener {
     public static final String BEDROCK_REFUSAL = "Screens work in Minecraft Java Edition only: Bedrock Edition cannot load the resource pack they are drawn with.";
     /** Why a player who declined the pack gets no view. */
     private static final String PACK_DECLINED = "You have not loaded the resource pack that screens need.";
+    /** Mode external: reads what the pack plugins made of our pack. */
+    private volatile MergeCheck mergeCheck;
+
     /** Why a player whose game failed to load the pack gets no view. */
     private static final String PACK_FAILED = "Your game could not load the resource pack of this server, which screens need.";
+
+    @Override
+    public void aims(java.util.List<AimMap> maps) {
+        ResourcePack built = pack;
+        if (built == null) return;
+        java.util.List<AimMap> given = java.util.List.copyOf(maps);
+        Threads.async(plugin, () -> {
+            try {
+                java.nio.file.Path plugins = plugin.getDataFolder().toPath().toAbsolutePath().getParent();
+                if (!built.aims(new Aims(given), settings.mergeShaders ? foreignNow(plugins) : java.util.List.of())) return;
+                MergeCheck check = mergeCheck;
+                if (check != null) check.ours(built.bytes);
+                plugin.getLogger().info("Put " + given.size() + " map(s) in the resource pack" + (built.mergedElsewhere()
+                        ? "; the pack plugin takes them up when it next builds the server's (/nexo reload)." : "."));
+                if (built.offers()) resend(built);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                plugin.getLogger().log(Level.WARNING, "Could not put the maps in the resource pack; it is as it was", e);
+            }
+        });
+    }
+
+    @Override
+    public boolean aimReady(AimMap map) {
+        return pack != null && settings.clientPointer && pack.placed(map) != null;
+    }
 
     @Override
     public View openView(Player player, ViewContent content, ViewOptions options) {
@@ -455,7 +488,10 @@ public final class Framework implements UIFramework, Listener {
         }
         // Our pack goes on top again if a sibling plugin's went over it; the view then waits for it (Views.packLoading).
         pack.raise(player);
-        return views.open(player, content, options == null ? ViewOptions.DEFAULT : options);
+        if (content instanceof AimContent aims && !aimReady(aims.scene().map())) {
+            throw new IllegalStateException("The resource pack does not have this map yet.");
+        }
+        return views.open(player, content, options == null ? ViewOptions.DEFAULT : options, pack::placed);
     }
 
     /**

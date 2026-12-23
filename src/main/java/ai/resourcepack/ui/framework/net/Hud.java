@@ -121,8 +121,7 @@ final class Hud extends ChannelOutboundHandlerAdapter implements SharedCompressi
             return false;
         }
         if (packets.isBoss(msg)) {
-            track(msg);
-            return now != null && now.bossBars();
+            return track(msg) && now != null && now.bossBars();
         }
         if (now != null && now.actionBar()) {
             String text = packets.actionBarText(msg);
@@ -131,25 +130,31 @@ final class Hud extends ChannelOutboundHandlerAdapter implements SharedCompressi
         return false;
     }
 
-    private void track(Object msg) {
+    /**
+     * Whether the bar is one this has seen added. One that is not was on the client before this was in the connection (MC GUI
+     * reloaded under a plugin that draws its HUD with packets, BetterHud): {@link #hide} cannot take it off, as nothing
+     * here could put it back, so what its own plugin does to it is passed on. BetterHud empties its bar when it is told to
+     * hide, once: dropped, the HUD would stay on screen over the page.
+     */
+    private boolean track(Object msg) {
         UUID bar = packets.bossOf(msg);
         HudPackets.BossKind kind = packets.kindOf(msg);
         if (kind == HudPackets.BossKind.ADD) {
             bars.put(bar, new Bar(msg));
-            return;
+            return true;
         }
         if (kind == HudPackets.BossKind.REMOVE) {
-            bars.remove(bar);
-            return;
+            return bars.remove(bar) != null;
         }
         Bar b = bars.get(bar);
-        if (b == null) return;
+        if (b == null) return false;
         switch (kind) {
             case PROGRESS -> b.progress = msg;
             case NAME -> b.name = msg;
             case STYLE -> b.style = msg;
             default -> b.properties = msg;
         }
+        return true;
     }
 
     /** Take [parts] off the client, for as long as a page covers them. */

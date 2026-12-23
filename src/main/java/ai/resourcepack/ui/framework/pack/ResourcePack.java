@@ -2,6 +2,7 @@ package ai.resourcepack.ui.framework.pack;
 
 import ai.resourcepack.common.host.PackUploader;
 import ai.resourcepack.ui.framework.Settings;
+import ai.resourcepack.ui.framework.api.AimMap;
 import ai.resourcepack.ui.framework.api.Pointer;
 import ai.resourcepack.ui.framework.platform.Platform;
 import ai.resourcepack.ui.framework.render.Palette;
@@ -51,6 +52,8 @@ import java.util.zip.ZipOutputStream;
  */
 public final class ResourcePack implements AutoCloseable {
     public static final UUID PACK_ID = UUID.nameUUIDFromBytes("uiengine:pack".getBytes(StandardCharsets.UTF_8));
+    /** The pictures of {@link Aims}. */
+    public static final Key AIM_FONT = Key.key("uiengine", "aim");
     public static final Key POINTER_FONT = Key.key("uiengine", "pointer");
     /** 1.21.11's pack format, the oldest the pack is for; 26.3 is 97.1, and an integer max_format of 97 covers every 97.x. */
     static final int FORMAT_OLDEST = Shaders.Dialect.V1_21_11.minFormat;
@@ -62,7 +65,16 @@ public final class ResourcePack implements AutoCloseable {
     public volatile byte[] bytes;
     public volatile String sha1;
     /** The pack as built, before any other plugin's text shader is merged in. */
-    private final byte[] own;
+    private volatile byte[] own;
+    private final Palette palette;
+    /** The maps the pack holds ({@link #aims(Aims)}), kept in {@link #AIMS} so the next start builds them in again. */
+    private volatile Aims aims;
+    private static final String AIMS = "aim-maps.bin";
+    /** What the pack the players are sent says of its maps, and the stamp of the file it was read from. */
+    private Map<String, Aims.Placed> live = Map.of();
+    private String liveStamp;
+    private long liveLooked;
+    private final Object liveLock = new Object();
     private final Path dataFolder;
     /** Mode upload: what puts the pack on the pack host, once started. */
     private volatile PackUploader uploader;
@@ -101,7 +113,9 @@ public final class ResourcePack implements AutoCloseable {
         Path cursors = dataFolder.resolve("cursors");
         Files.createDirectories(cursors);
         loadCursors(cursors, logger);
-        this.own = build(palette, sounds, logger);
+        this.palette = palette;
+        this.aims = savedAims(dataFolder.resolve(AIMS), logger);
+        this.own = build(palette, sounds, logger, aims);
         this.dataFolder = dataFolder;
         Merged m = mergeIn(foreign);
         this.mergedWith = m.with();
@@ -115,6 +129,84 @@ public final class ResourcePack implements AutoCloseable {
         if (settings.packMode == Settings.PackMode.EXTERNAL) unpack(bytes, dataFolder.resolve(FOLDER), logger);
         ai.resourcepack.ui.StartupNotes.say(logger, "Pack", "Built, " + Math.max(1, bytes.length / 1024) + " KB (pack.zip)",
                 "Resource pack built: " + bytes.length + " bytes, sha1 " + sha1 + " (also written to pack.zip)");
+    }
+
+    private static Aims savedAims(Path file, Logger logger) {
+        if (!Files.isRegularFile(file)) return Aims.NONE;
+        try {
+            return Aims.load(Files.readAllBytes(file));
+        } catch (IOException | RuntimeException e) {
+            logger.warning("Could not read the maps in " + file.getFileName() + ", so the pack has none until a plugin gives them again: " + e);
+            return Aims.NONE;
+        }
+    }
+
+    /**
+     * Puts [next] in the pack in place of the maps it has: at once in what MC GUI sends or hands over, and kept for the next
+     * start. A pack plugin takes it up at its own next build. True if anything changed. Off the server thread: it draws files.
+     */
+    public synchronized boolean aims(Aims next, List<ForeignShaders.Found> foreign) throws IOException, InterruptedException {
+        if (prints(next.placed).equals(prints(aims.placed))) return false;
+        byte[] built = build(palette, dataFolder.resolve("sounds"), logger, next);
+        byte[] before = own;
+        own = built;
+        Merged m;
+        try {
+            m = mergeIn(foreign);
+            if (settings.packMode == Settings.PackMode.UPLOAD && uploader != null) hosted = uploader.ensure(sha1(m.zip()), m.zip(), "the MC GUI pack");
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            own = before;
+            throw e;
+        }
+        bytes = m.zip();
+        sha1 = sha1(bytes);
+        mergedWith = m.with();
+        mergedFrom = keys(foreign);
+        aims = next;
+        synchronized (liveLock) {
+            liveStamp = null;
+        }
+        Files.write(dataFolder.resolve(AIMS), next.save());
+        Files.write(dataFolder.resolve("pack.zip"), bytes);
+        if (settings.packMode == Settings.PackMode.EXTERNAL) unpack(bytes, dataFolder.resolve(FOLDER), logger);
+        return true;
+    }
+
+    private static Map<String, String> prints(Map<String, Aims.Placed> placed) {
+        Map<String, String> out = new java.util.HashMap<>();
+        placed.forEach((id, p) -> out.put(id, p.print()));
+        return out;
+    }
+
+    /**
+     * Where the pack the players are sent has [map], or null if it has it not, or not as it is now: in mode external that is
+     * the pack a pack plugin built, which is as old as its last build.
+     */
+    public Aims.Placed placed(AimMap map) {
+        // Not the lock the pack is built under: the server thread asks this.
+        synchronized (liveLock) {
+            look();
+            Aims.Placed p = live.get(map.id());
+            return p != null && p.print().equals(map.print()) ? p : null;
+        }
+    }
+
+    private void look() {
+        long now = System.currentTimeMillis();
+        if (liveStamp == null || now - liveLooked > 2000) {
+            liveLooked = now;
+            Path zip = mergedElsewhere() ? MergeCheck.built(dataFolder.toAbsolutePath().getParent()) : null;
+            try {
+                String stamp = zip == null ? sha1 : Files.getLastModifiedTime(zip) + ":" + Files.size(zip);
+                if (!stamp.equals(liveStamp)) {
+                    live = zip == null ? aims.placed : MergeCheck.aims(zip);
+                    liveStamp = stamp;
+                }
+            } catch (IOException | RuntimeException e) {
+                // Being written: the next look reads it.
+                liveStamp = null;
+            }
+        }
     }
 
     private record Merged(byte[] zip, ForeignShaders.Found with) {}
@@ -500,6 +592,10 @@ public final class ResourcePack implements AutoCloseable {
     }
 
     static byte[] build(Palette palette, Path sounds, Logger logger) throws IOException {
+        return build(palette, sounds, logger, Aims.NONE);
+    }
+
+    static byte[] build(Palette palette, Path sounds, Logger logger, Aims aims) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {
             Entries e = new Entries(zip);
@@ -508,8 +604,8 @@ public final class ResourcePack implements AutoCloseable {
                 for (String base : d.overlay() == null ? List.of("", overlayOf(d) + "/") : List.of(overlayOf(d) + "/")) {
                     String assets = base + "assets/";
                     String root = assets + "minecraft/shaders/core/";
-                    e.put(root + d.textShader() + ".vsh", Shaders.textVsh(d, palette));
-                    e.put(root + d.textShader() + ".fsh", Shaders.textFsh(d, palette));
+                    e.put(root + d.textShader() + ".vsh", Shaders.textVsh(d, palette, aims));
+                    e.put(root + d.textShader() + ".fsh", Shaders.textFsh(d, palette, aims));
                     e.put(root + "position_tex_color.vsh", Shaders.positionTexColorVsh(d));
                     e.put(root + "position_tex_color.fsh", Shaders.positionTexColorFsh(d));
                     // The world round an overlay's panel, kept still: passes of the outline post effect, which a glowing
@@ -580,6 +676,7 @@ public final class ResourcePack implements AutoCloseable {
             }
             e.put("assets/uiengine/font/pointer.json", "{\"providers\": [\n  " + String.join(",\n  ", providers) + "\n]}\n");
             e.put("assets/uiengine/textures/font/pointer.png", png(faint(pointerSheet())));
+            if (!aims.maps.isEmpty()) for (Map.Entry<String, byte[]> f : aims.files().entrySet()) e.put(f.getKey(), f.getValue());
             soundFiles(e, sounds, logger);
         }
         return out.toByteArray();
@@ -697,7 +794,7 @@ public final class ResourcePack implements AutoCloseable {
         return out;
     }
 
-    private static byte[] png(BufferedImage image) throws IOException {
+    static byte[] png(BufferedImage image) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         // Buffered in memory: ImageIO.write to a plain stream buffers through a file in the temp folder, and a
         // host's full /tmp then stops the pack building with "No space left on device".

@@ -60,6 +60,15 @@ public interface UIFramework {
      */
     java.util.concurrent.Executor serverThread();
 
+    /**
+     * Puts these maps in the resource pack, in place of all it had, for {@link AimContent}: at once in MC GUI's own, which a
+     * pack plugin takes up when it next builds the server's ({@code /nexo reload}). Kept over restarts. Returns at once.
+     */
+    void aims(java.util.List<AimMap> maps);
+
+    /** Whether the resource pack this server's players are sent has [map] exactly as it is, so a view over it can open. */
+    boolean aimReady(AimMap map);
+
     /** Set by the plugin itself; not for other plugins. */
     final class Holder {
         private Holder() {}

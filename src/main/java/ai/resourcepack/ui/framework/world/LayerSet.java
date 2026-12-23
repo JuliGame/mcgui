@@ -127,6 +127,10 @@ final class LayerSet implements HoverLayers {
 
     @Override
     public Layer prepare(int[] argb, int x, int y, int w, int h, BooleanSupplier stop) {
+        return prepare(palette, cols, rows, argb, x, y, w, h, stop);
+    }
+
+    static Prepared prepare(Palette palette, int cols, int rows, int[] argb, int x, int y, int w, int h, BooleanSupplier stop) {
         int x0 = Math.max(0, x), y0 = Math.max(0, y), x1 = Math.min(cols * 128, x + w), y1 = Math.min(rows * 128, y + h);
         if (x1 <= x0 || y1 <= y0) return new Prepared(cols, rows, new int[0][], new byte[0][]);
         Pixels key = pixels(palette, cols, rows, argb, x, y, w, h);

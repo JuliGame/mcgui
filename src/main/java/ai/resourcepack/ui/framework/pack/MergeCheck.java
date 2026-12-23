@@ -55,8 +55,8 @@ public final class MergeCheck {
     private final Path plugins;
     /** {@link #OUTPUTS} of the pack plugins this server has. */
     private final Map<String, String> outputs = new LinkedHashMap<>();
-    private final Map<String, byte[]> ours;
-    private final JsonArray ourOverlays;
+    private Map<String, byte[]> ours;
+    private JsonArray ourOverlays;
     private final Logger logger;
     private final Map<Path, String> seen = new HashMap<>();
     private final Map<Path, String> said = new HashMap<>();
@@ -81,9 +81,41 @@ public final class MergeCheck {
     public MergeCheck(Path plugins, byte[] ourZip, Logger logger, java.util.function.Predicate<String> installed) throws IOException {
         this.plugins = plugins;
         for (Map.Entry<String, String> e : OUTPUTS.entrySet()) if (installed.test(e.getKey())) outputs.put(e.getKey(), e.getValue());
+        this.logger = logger;
+        ours(ourZip);
+    }
+
+    /** MC GUI's pack changed ({@link ResourcePack#aims}): merged packs built from here on are held to [ourZip]. */
+    public final synchronized void ours(byte[] ourZip) throws IOException {
         this.ours = unzip(new ZipInputStream(new ByteArrayInputStream(ourZip)));
         this.ourOverlays = overlays(meta(ours));
-        this.logger = logger;
+    }
+
+    /**
+     * The newest pack a pack plugin built under [plugins], or null. BetterHud's only when no other did: beside one it is
+     * a part of that one's, which players get, and a reload of BetterHud alone makes it the newer of the two.
+     */
+    static Path built(Path plugins) {
+        Path newest = null;
+        for (String out : OUTPUTS.values()) {
+            if (out.equals(OUTPUTS.get("BetterHud"))) continue;
+            Path zip = plugins.resolve(out);
+            if (Files.isRegularFile(zip) && (newest == null || zip.toFile().lastModified() > newest.toFile().lastModified())) newest = zip;
+        }
+        if (newest != null) return newest;
+        Path hud = plugins.resolve(OUTPUTS.get("BetterHud"));
+        return Files.isRegularFile(hud) ? hud : null;
+    }
+
+    /** What a pack plugin's pack says of the maps in it ({@link Aims#FILE}). */
+    static Map<String, Aims.Placed> aims(Path zip) throws IOException {
+        try (ZipFile z = new ZipFile(zip.toFile())) {
+            ZipEntry entry = z.getEntry(Aims.FILE);
+            if (entry == null) return Map.of();
+            try (InputStream in = z.getInputStream(entry)) {
+                return Aims.read(in.readAllBytes());
+            }
+        }
     }
 
     /** Looks at every merged pack that changed since the last look, and logs what is new. Off the server thread. */

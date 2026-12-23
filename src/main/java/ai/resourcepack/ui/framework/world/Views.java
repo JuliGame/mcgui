@@ -4,6 +4,9 @@ import ai.resourcepack.ui.framework.platform.Platform;
 import ai.resourcepack.ui.framework.platform.Threads;
 import ai.resourcepack.ui.framework.OpenTrace;
 import ai.resourcepack.ui.framework.Settings;
+import ai.resourcepack.ui.framework.api.AimCards;
+import ai.resourcepack.ui.framework.api.AimContent;
+import ai.resourcepack.ui.framework.api.AimMap;
 import ai.resourcepack.ui.framework.api.Canvas;
 import ai.resourcepack.ui.framework.api.Click;
 import ai.resourcepack.ui.framework.api.CloseReason;
@@ -17,6 +20,7 @@ import ai.resourcepack.ui.framework.net.ClientVersion;
 import ai.resourcepack.ui.framework.net.MapSender;
 import ai.resourcepack.ui.framework.net.Nms;
 import ai.resourcepack.ui.framework.net.Pipeline;
+import ai.resourcepack.ui.framework.pack.Aims;
 import ai.resourcepack.ui.framework.pack.ResourcePack;
 import ai.resourcepack.ui.framework.pack.Shaders;
 import ai.resourcepack.ui.framework.render.Palette;
@@ -256,9 +260,12 @@ public final class Views implements Listener {
         /** The canvas the last assignment showed (the content may hand over another). */
         volatile Canvas shown;
         /** Pixels per degree of turn: for a client-placed pointer, the one the shader is told too. */
-        final double speed;
+        /** Under the view's lock for an aim, whose maps each have their own. */
+        volatile double speed;
         /** The yaw that looks straight at the picture's centre. */
         final float refYaw;
+        /** Where the camera is, level and square to the picture. */
+        final Location eye;
         /** What a server-placed pointer's player rides; null for a client-placed pointer, whose player rides nothing. */
         final ArmorStand vehicle;
         /** Where a client-placed pointer's player is held: their feet, so their eye is on the flagged spot. */
@@ -277,6 +284,15 @@ public final class Views implements Listener {
         final PrivateView privateView;
         /** Hover layers (see {@link HoverLayers}); null without. */
         final LayerSet layers;
+        /** An {@link AimContent}'s map, piece by piece; null for any other content. */
+        AimPieces pieces;
+        /** Pieces of maps shown before, on their client until the ones after them surely are (see scene). */
+        final List<TextDisplay> leaving = new ArrayList<>();
+        /** What hangs beside the pieces' spots, and its {@code changes()} the client's frames last matched. */
+        AimCardSet cards;
+        int cardsFramed;
+        /** Where the players' pack has a map, or null. */
+        java.util.function.Function<AimMap, Aims.Placed> maps;
         final int openedAt, deadline;
         final int pointerId;
         /** Written under the view's lock on the netty thread as the mouse moves, read by the server thread. */
@@ -348,6 +364,7 @@ public final class Views implements Listener {
             this.shown = canvas;
             this.speed = speed;
             this.refYaw = cameraAt.getYaw();
+            this.eye = cameraAt.clone();
             this.vehicle = vehicle;
             this.seat = seat;
             this.camera = camera;
@@ -376,6 +393,8 @@ public final class Views implements Listener {
             if (pointer != null) out.add(pointer);
             if (glow != null) out.add(glow);
             if (notice != null) out.add(notice);
+            if (pieces != null) out.addAll(pieces.all());
+            out.addAll(leaving);
             return out;
         }
 
@@ -392,6 +411,7 @@ public final class Views implements Listener {
         @Override public void pointer(Pointer shape) { this.shape = shape == null ? Pointer.ARROW : shape; }
         @Override public boolean shown() { return revealed; }
         @Override public HoverLayers layers() { return layers; }
+        @Override public AimCards cards() { return cards; }
 
         @Override
         public void restSlot(int slot) {
@@ -401,6 +421,76 @@ public final class Views implements Listener {
             p.getInventory().setHeldItemSlot(slot);
         }
         @Override public boolean open() { return !closed; }
+
+        /** The cursor's furthest left or up and right or down, in canvas pixels: the canvas's edges, or an aim's map's. */
+        double least(boolean x) {
+            return pieces == null ? 0 : (x ? canvas.width() / 2.0 : canvas.height() / 2.0) - reach(x);
+        }
+
+        double most(boolean x) {
+            return pieces == null ? (x ? canvas.width() : canvas.height()) - 1.0 : (x ? canvas.width() / 2.0 : canvas.height() / 2.0) + reach(x);
+        }
+
+        private double reach(boolean x) {
+            return AimMap.MOUSE_SCALE * (x ? pieces.map().reachX() : pieces.map().reachY());
+        }
+
+        /** The cursor on spot [spot], or on the map's middle if negative, and the seat facing it: before the player sits, that is all it takes. */
+        private void lookAt(int spot) {
+            AimMap map = pieces.map();
+            AimMap.Spot s = spot < 0 ? null : map.spots().get(spot);
+            cursorX = canvas.width() / 2.0 + (s == null ? 0 : (s.x() - map.middleX()) * AimMap.MOUSE_SCALE);
+            cursorY = canvas.height() / 2.0 + (s == null ? 0 : (s.y() - map.middleY()) * AimMap.MOUSE_SCALE);
+            seat.setYaw(refYaw + (float) ((cursorX - canvas.width() / 2.0) / speed));
+            seat.setPitch((float) ((cursorY - canvas.height() / 2.0) / speed));
+            pointerMoved = true;
+        }
+
+        @Override
+        public boolean scene(AimContent.Scene scene) {
+            Player p = player();
+            if (pieces == null || closed || p == null) return false;
+            if (scene.map().id().equals(pieces.map().id())) {
+                pieces.show(scene);
+                return true;
+            }
+            Aims.Placed placed = maps.apply(scene.map());
+            if (placed == null) return false;
+            AimPieces before = pieces;
+            synchronized (this) {
+                speed = aimSpeed(scene.map(), speedFor(p, canvas, true));
+                cards.map(placed.number(), speed, scene.zoom() * AimPieces.ARRIVAL);
+                pieces = new AimPieces(scene, placed, aimsFrom(this), cards);
+                lookAt(-1);
+            }
+            if (!revealed) {
+                before.all().forEach(Entity::remove);
+                return true;
+            }
+            // A client draws a display from its first tick of it on: taken off at once, the ones before would leave nothing
+            // but the world till then.
+            before.behind();
+            leaving.addAll(before.all());
+            showPieces(p, this);
+            Threads.onLater(plugin, p, () -> {
+                before.all().forEach(Entity::remove);
+                leaving.removeAll(before.all());
+            }, LEAVE);
+            return true;
+        }
+
+        @Override
+        public void aimAt(int spot) {
+            Player p = player();
+            if (pieces == null || closed || p == null || spot >= pieces.map().spots().size()) return;
+            synchronized (this) {
+                lookAt(spot);
+                if (!revealed) return;
+                serverTurns.incrementAndGet();
+                pipeline.sendNow(player, nms.rotate(seat.getYaw(), false, seat.getPitch(), false));
+                pipeline.afterClientCaughtUp(p, serverTurns::incrementAndGet);
+            }
+        }
 
         @Override
         public void close() {
@@ -453,7 +543,7 @@ public final class Views implements Listener {
         return false;
     }
 
-    public View open(Player player, ViewContent content, ViewOptions options) {
+    public View open(Player player, ViewContent content, ViewOptions options, java.util.function.Function<AimMap, Aims.Placed> placed) {
         close(player, CloseReason.CLOSED);
         // The view holds them its own way from here, and lets go of them itself.
         releaseFreeMap(player);
@@ -496,21 +586,30 @@ public final class Views implements Listener {
             cam = eye;
             seat = cam.clone().subtract(0, standingEyeHeight(player), 0);
         }
+        if (content instanceof AimContent) {
+            if (canvas.cols() != AimContent.COLS || canvas.rows() != AimContent.ROWS) throw new IllegalArgumentException("an AimContent is 16 by 9 maps");
+            // Nowhere to hold them still: the map goes by their own look, and nothing else can draw it.
+            if (!clientPointer) throw new IllegalStateException("There isn't enough room around " + player.getName() + " for this view");
+        }
         // On their client only, and not yet: the maps go out first, and the frames only appear once they can show them.
         // In the camera's block whatever the pointer, so no camera turn culls them: F5's view from the front turns a
         // mannequin camera half round as much as a player's own (the maps place themselves, HI_TILED).
         wall.spawnFor(nms, player, MapWall.Stack.at(cam));
         double speed = speedFor(player, canvas, clientPointer);
+        AimContent aimed = content instanceof AimContent a ? a : null;
+        if (aimed != null) {
+            // The aim goes past the canvas's edges, as far as the map does: so must a turn.
+            speed = aimSpeed(aimed.scene().map(), speed);
+        }
         LayerSet layers = null;
         // After the tiles' ids and an overlay's signature's (MapWall.signatureMapId).
         int layerMaps = Math.min(settings.hoverLayers, span - canvas.tiles() - 1);
-        if (clientPointer && layerMaps > 0) {
+        if (clientPointer && layerMaps > 0 && aimed == null) {
             // Hover layers carry the speed to the shader in steps: the server's cursor goes by the same.
             speed = Shaders.layerSpeed(speed);
             MapWall row = new MapWall(world, wall.anchorX, wall.anchorY, wall.anchorZ, wall.facing, layerMaps, 1, base + canvas.tiles() + 1);
             row.spawnFor(nms, player, MapWall.Stack.at(cam));
-            int side = (wall.facing.getModZ() != 0 ? Palette.LAYER_ALONG_Z : 0)
-                    | (wall.facing.getModX() + wall.facing.getModZ() > 0 ? Palette.LAYER_LOOKS_NEGATIVE : 0);
+            int side = layerSide(wall.facing);
             layers = new LayerSet(palette, new Canvas(palette, layerMaps, 1, sender::wake), row, canvas.cols(), canvas.rows(), speed, side);
         }
 
@@ -593,7 +692,18 @@ public final class Views implements Listener {
 
         ViewImpl view = new ViewImpl(player, content, canvas, wall, options, clientPointer, keeps, speed, vehicle, seat, camera, target, pointer, notice,
                 glow, from, cam, layers);
+        if (aimed != null) {
+            view.maps = placed;
+            MapWall row = new MapWall(world, wall.anchorX, wall.anchorY, wall.anchorZ, wall.facing, AimCardSet.MAPS, 1, base + canvas.tiles() + 1);
+            row.spawnFor(nms, player, MapWall.Stack.at(cam));
+            view.cards = new AimCardSet(palette, new Canvas(palette, AimCardSet.MAPS, 1, sender::wake), row, layerSide(wall.facing));
+            AimContent.Scene scene = aimed.scene();
+            Aims.Placed at = placed.apply(scene.map());
+            view.cards.map(at.number(), speed, scene.zoom() * AimPieces.ARRIVAL);
+            view.pieces = new AimPieces(scene, at, aimsFrom(view), view.cards);
+        }
         views.put(player.getUniqueId(), view);
+        if (view.pieces != null) view.lookAt(aimed.start());
         if (trace != null) trace.view(view, keeps ? "overlay" : options.overlay() ? "overlay, world live round it" : "fullscreen");
         waiting.add(view);
         // Remembered on the player, so a crash mid-view cannot leave them stuck in adventure mode or in the ground.
@@ -926,6 +1036,18 @@ public final class Views implements Listener {
             if (!v.wall.allShown() && sender.delivered(v.player, v.wall)) v.wall.showTo(p);
         }
         if (v.layers != null && v.revealed) frameLayers(p, v);
+        if (v.cards != null) {
+            v.cards.tick(v.wall.world.getGameTime());
+            v.pieces.lines();
+            int changes = v.cards.changes();
+            if (v.revealed && changes != v.cardsFramed) {
+                boolean[] framed = v.cards.framed();
+                if (sender.delivered(v.player, v.cards.wall)) {
+                    v.cards.wall.frameOnly(p, framed);
+                    v.cardsFramed = changes;
+                }
+            }
+        }
         // A client that never takes the teleport (another plugin cancelled it), or a kept overlay's turn, must not
         // leave the mouse dead.
         if (v.awaitingTeleport && now >= v.settleBy) v.awaitingTeleport = false;
@@ -1139,6 +1261,41 @@ public final class Views implements Listener {
         }, 2);
     }
 
+    /** [speed] made fast enough for a map's furthest spots to be a turn away that a neck can make. */
+    /** Ticks a map's pieces stay behind the ones after them. */
+    private static final int LEAVE = 4;
+
+    /** A hover layer's or a card's {@code side} (Palette.markLayer) on a wall facing [facing]. */
+    private static int layerSide(BlockFace facing) {
+        return (facing.getModZ() != 0 ? Palette.LAYER_ALONG_Z : 0) | (facing.getModX() + facing.getModZ() > 0 ? Palette.LAYER_LOOKS_NEGATIVE : 0);
+    }
+
+    private static double aimSpeed(AimMap map, double speed) {
+        return Math.min(Shaders.CLIENT_POINTER_MAX_SPEED,
+                Math.max(speed, AimMap.MOUSE_SCALE * Math.max(map.reachX() / CLIENT_MAX_YAW, map.reachY() / CLIENT_MAX_PITCH)));
+    }
+
+    /** Where a map's pieces hang: as a client-placed pointer does, so their distance says the speed. */
+    private static Location aimsFrom(ViewImpl v) {
+        Location at = v.eye.clone();
+        at.add(v.eye.getDirection().multiply(Shaders.clientPointerDistance(v.speed)));
+        at.setYaw(MapWall.yawFacing(v.wall.facing.getModX(), v.wall.facing.getModZ()));
+        at.setPitch(0);
+        return at;
+    }
+
+    private void showPieces(Player p, ViewImpl v) {
+        for (TextDisplay d : v.pieces.all()) {
+            p.showEntity(plugin, d);
+            keepOutOfTurbo(p, d);
+        }
+        AimPieces shown = v.pieces;
+        // Once the client has them as they came, so that it glides from there.
+        Threads.onLater(plugin, p, () -> {
+            if (v.pieces == shown && !v.closed) shown.arrive();
+        }, 3);
+    }
+
     private void reveal(Player p, ViewImpl v) {
         // Before revealed, so turned() never reads a rotation from before the teleport below as the start.
         v.settleBy = Platform.tick() + SETTLE_TIMEOUT;
@@ -1162,6 +1319,7 @@ public final class Views implements Listener {
             // eye is on the flagged spot from the first frame after the teleport, looking at the picture's
             // centre, and their own eye stays the camera.
             hold(p);
+            if (v.pieces != null) showPieces(p, v);
             p.setGliding(false);
             Platform.teleport(p, v.seat);
         } else {
@@ -1430,7 +1588,7 @@ public final class Views implements Listener {
         v.lastYaw = yaw;
         v.primed = true;
         double x = w / 2 + v.speed * turn, y = h / 2 + v.speed * pitch;
-        double cx = Math.max(0, Math.min(w - 1.0, x)), cy = Math.max(0, Math.min(h - 1.0, y));
+        double cx = Math.max(v.least(true), Math.min(v.most(true), x)), cy = Math.max(v.least(false), Math.min(v.most(false), y));
         double whole = w / 2 + v.speed * v.turnYaw;
         boolean moved = cx != v.cursorX || cy != v.cursorY;
         v.cursorX = cx;
@@ -1438,7 +1596,7 @@ public final class Views implements Listener {
         // The rotation after a click: where its pointer was drawn.
         if (v.clicksPlaced != v.clicksSeen) placeClicks(v, "its rotation");
         if (moved) queueReport(v);
-        double backX = Math.max(0, Math.min(w - 1.0, whole)) - whole, backY = cy - y;
+        double backX = Math.max(v.least(true), Math.min(v.most(true), whole)) - whole, backY = cy - y;
         if (!v.correcting && (Math.abs(backX) > 0.5 || Math.abs(backY) > 0.5)) {
             Player p = Bukkit.getPlayer(v.player);
             if (p == null) return;
@@ -1507,7 +1665,7 @@ public final class Views implements Listener {
         if (v.waitingClicks.isEmpty()) return;
         List<java.util.function.BiConsumer<Integer, Integer>> run = new ArrayList<>(v.waitingClicks);
         v.waitingClicks.clear();
-        int px = (int) v.clickX, py = (int) v.clickY;
+        int px = (int) Math.floor(v.clickX), py = (int) Math.floor(v.clickY);
         debug(run.size() + " click(s) placed after " + after + " at " + px + "," + py);
         serverThread(v).execute(() -> {
             if (v.closed || views.get(v.player) != v) return;
@@ -1528,8 +1686,8 @@ public final class Views implements Listener {
                 x = (int) v.cursorX;
                 y = (int) v.cursorY;
             } else if (v.clicksPlaced == v.clicksSeen) {
-                x = (int) v.clickX;
-                y = (int) v.clickY;
+                x = (int) Math.floor(v.clickX);
+                y = (int) Math.floor(v.clickY);
                 // Where the cursor was before the click's own rotation: what using it would have missed by.
                 debug("click at " + x + "," + y + ", before its rotation " + (int) v.preClickX + "," + (int) v.preClickY);
             } else {
@@ -1564,7 +1722,7 @@ public final class Views implements Listener {
      * as soon as a turn moves the cursor (see turned) and again each tick, which then finds nothing new.
      */
     private void report(ViewImpl v) {
-        int x = (int) v.cursorX, y = (int) v.cursorY;
+        int x = (int) Math.floor(v.cursorX), y = (int) Math.floor(v.cursorY);
         // A view opens with the pointer in the middle, wherever the player's mouse is: whatever happens to be
         // there should not light up until they move it, so the first report waits for a deliberate move.
         if (!v.pointerMoved) {
@@ -1588,7 +1746,7 @@ public final class Views implements Listener {
         if (pointer == null) return;
         // A kept overlay's pointer shows once the turn to its axis has been taken: before that it is drawn from wherever
         // the player was looking.
-        Pointer shape = v.aligning ? Pointer.HIDDEN : v.shape;
+        Pointer shape = v.aligning || v.pieces != null ? Pointer.HIDDEN : v.shape;
         if (shape != v.shownShape) {
             v.shownShape = shape;
             int size = v.options.pointerSize() > 0 ? v.options.pointerSize() : Math.max(16, v.canvas.height() / 40);
@@ -1635,6 +1793,7 @@ public final class Views implements Listener {
             out.add(new MapSender.Assignment(p, v.wall, canvas, hi));
             // After the view's own, so a layer taken off as the picture under it changes goes out in the same pass.
             if (v.layers != null) out.add(new MapSender.Assignment(p, v.layers.wall, v.layers.canvas, Canvas.Encoding.HI));
+            if (v.cards != null) out.add(new MapSender.Assignment(p, v.cards.wall, v.cards.canvas, Canvas.Encoding.HI));
         }
     }
 
@@ -1713,6 +1872,7 @@ public final class Views implements Listener {
         v.privateView.close(plugin, player, e -> e instanceof Player other && views.containsKey(other.getUniqueId()));
         v.wall.despawn();
         if (v.layers != null) v.layers.wall.despawn();
+        if (v.cards != null) v.cards.wall.despawn();
         player.getPersistentDataContainer().remove(returnKey);
         for (Map.Entry<Key, Boolean> held : v.held.entrySet()) {
             if (!held.getValue()) continue;

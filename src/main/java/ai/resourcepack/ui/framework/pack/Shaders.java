@@ -921,6 +921,11 @@ public final class Shaders {
      * ({@link #ENCODED_VIEW}).
      */
     public static String textVsh(Dialect d, Palette palette) {
+        return textVsh(d, palette, Aims.NONE);
+    }
+
+    /** With what {@link AimShader} needs for [aims], if any. */
+    static String textVsh(Dialect d, Palette palette, Aims aims) {
         String declarations = include(d, "globals.glsl") + "uniform sampler2D Sampler0;\n";
         declarations = MERGE_MARKER + "provides CameraBlockPos GlintAlpha CameraOffset GameTime ScreenSize MenuBlurRadius UseRgss\n" + declarations;
         String gui = d.presplit() ? "    if (mcb_gui()) {\n" : "#ifdef IS_GUI\n";
@@ -929,7 +934,7 @@ public final class Shaders {
         boolean freeMap = d.compareTo(Dialect.V26_1) >= 0;
         String epilogue = helpers(VERTEX_HELPERS) + FRAGMENT_HELPERS + decoderCore(palette)
                 + (d.presplit() ? "\nbool mcb_gui() { return ProjMat[3][3] == 1.0; }\n" : "")
-                + VERTEX_VIEW.replace("@GRAY@", d.presplit() ? "" : "#ifndef IS_GRAYSCALE\n")
+                + AimShader.vertexDeclared(aims) + VERTEX_VIEW.replace("@CARD@", AimShader.vertexCard(aims)).replace("@GRAY@", d.presplit() ? "" : "#ifndef IS_GRAYSCALE\n")
                         .replace("@ENDGRAY@", d.presplit() ? "" : "#endif\n")
                         .replace("@SEE@", d.presplit() ? "" : "#ifdef IS_SEE_THROUGH\n")
                         .replace("@ENDSEE@", d.presplit() ? "" : "#endif\n")
@@ -937,9 +942,9 @@ public final class Shaders {
                         // Before 26.2 see-through text has shaders of its own (seeThroughVsh), never this one.
                         .replace("@SEEBODY@", d.presplit() ? "" : "    if (mcbSeated > 0.5 && mcbPointer == 0) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);\n")
                 // FreeMap is for 26.1 and later. After ours: a text with its mark is its alone.
-                + (freeMap ? freeMap(true) : "")
+                + (freeMap ? freeMap(true) : "") + AimShader.vertex(aims)
                 + "\nvoid main() {\n    " + VERTEX_BASE + "();\n" + gui + "    mcb_gui_vertex();\n" + world + "    mcb_world_vertex();\n"
-                + (freeMap ? "    fm_world_vertex();\n" : "") + end + "}\n";
+                + (freeMap ? "    fm_world_vertex();\n" : "") + (aims.maps.isEmpty() ? "" : "    mcb_aim_vertex();\n") + end + "}\n";
         epilogue = epilogue.replace("@PR@", String.valueOf(POINTER_RED)).replace("@PC@", String.valueOf(CLIENT_POINTER_RED))
                 .replace("@NOTICE@", (NOTICE_RGB >> 16) + ", " + (NOTICE_RGB >> 8 & 255) + ", " + (NOTICE_RGB & 255) + ", " + NOTICE_ALPHA)
                 .replace("@SIGTILE@", SIGNATURE_TILE + ".0")
@@ -1077,6 +1082,7 @@ public final class Shaders {
             @ENDGRAY@    int mcbKind = mcbMap;
                 int mcbPointer = 0;
                 int mcbPriority = 0;
+                ivec4 mcbCard = ivec4(0);
                 if (mcbSeated > 0.5) {
                     ivec3 mcbRgb = ivec3(round(Color.rgb * 255.0));
                     vec2 mcbGrid = vec2(0.0);
@@ -1118,7 +1124,7 @@ public final class Shaders {
                         // plane, below.
                         int mcbFlags = mcb_symbol(ivec2(5, 1));
                         vec2 mcbViewGrid = vec2(float(mcb_symbol(ivec2(2, 0))), float(mcb_symbol(ivec2(3, 0))));
-                        if (mcb_layer_on(mcbViewGrid * 128.0, mcbFlags)) {
+                        @CARD@if (mcb_layer_on(mcbViewGrid * 128.0, mcbFlags)) {
                             mcbPriority = (mcbFlags >> 2) + 1;
                             vec2 mcbOrigin = vec2(mcb_layer_edge(2, 1), mcb_layer_edge(14, 0) - 2.0);
                             vec2 mcbAt = (mcbOrigin + mcbUv * 128.0) / (mcbViewGrid * 128.0);
@@ -1153,7 +1159,7 @@ public final class Shaders {
                     vertexColor = vec4(vec3(mcbLight), @EPOINTER@ * float(mcbPointer) + (mcbRev ? 8.0 : 0.0) + mcbAlpha);
                 } else if (mcbMap >= 3) {
                     bool mcbFill = mcbMap != 7 && mcb_fill_right(mcb_info(mcbMap)) > 0.5;
-                    ivec4 mcbTint = mcbMap != 7 ? mcb_tint_symbols() : ivec4(0);
+                    ivec4 mcbTint = mcbMap != 7 ? mcb_tint_symbols() : mcbCard;
                     int mcbRed = mcbKind | (mcbFill ? 8 : 0) | (mcbPriority << 4) | (mcbRev ? 1024 : 0);
                     vertexColor = vec4(float(mcbRed), float(mcbBase.x / 128 + 64 * (mcbBase.y / 128)),
                                        float(mcbTint.x * 256 + mcbTint.y), @EVIEW@ + float(mcbTint.z * 256 + mcbTint.w));
@@ -1280,6 +1286,11 @@ public final class Shaders {
      * on a wall is found here, pixel by pixel, by its marker, so walls draw whoever's text.vsh runs.
      */
     public static String textFsh(Dialect d, Palette palette) {
+        return textFsh(d, palette, Aims.NONE);
+    }
+
+    static String textFsh(Dialect d, Palette palette, Aims aims) {
+        String ours = AimShader.fragment(aims) + FRAGMENT_OURS.replace("@AIMS@", AimShader.fragmentHook(aims)).replace("@CARDF@", AimShader.fragmentCard(aims));
         boolean oit = d == Dialect.V26_3;
         String emitBody = oit ? """
                 #ifdef OIT_ALPHA_ONLY
@@ -1303,7 +1314,7 @@ public final class Shaders {
                 // output is a weighted share, not a colour.
                 void mcb_emit(vec4 c, float depth, bool pointer) {
                 """ + emitBody + "}\n"
-                + (d.presplit() ? FRAGMENT_OURS : "#ifndef IS_GUI\n" + FRAGMENT_OURS + "#endif\n") + """
+                + (d.presplit() ? ours : "#ifndef IS_GUI\n" + ours + "#endif\n") + """
 
                 void main() {
                     // Derivatives before any branch or discard.
@@ -1399,7 +1410,7 @@ public final class Shaders {
             // whoever's text.vsh ran). Anything else is left to the text shader we were put after.
             bool mcb_fragment(vec2 mcbFootprint) {
                 vec4 code = vertexColor;
-                if (code.w >= @EPOINTER@ - 0.5 && code.w < @EVIEW@ - 0.5) {
+@AIMS@                if (code.w >= @EPOINTER@ - 0.5 && code.w < @EVIEW@ - 0.5) {
                     // A seated player's pointer, drawn white, as near as depth goes, in front of the picture and of all else.
                     int kind = int(floor(code.w / @EPOINTER@));
                     float rest = code.w - @EPOINTER@ * float(kind);
@@ -1467,7 +1478,7 @@ public final class Shaders {
                     // An overlay's panel (6) is there or not, never blended with the world behind it: round it the
                     // post effect shows the world as it was, tinted there. A hover layer likewise over its view.
                     if (mcbMap >= 6) mcbPicture = mcbPicture.a < 0.5 ? vec4(0.0) : vec4(mcbPicture.rgb, 1.0);
-                    // Where the picture is transparent the world behind shows, on someone's own view under its
+                    @CARDF@                    // Where the picture is transparent the world behind shows, on someone's own view under its
                     // tint: the picture over the tint over the world, as one colour blended over the world.
                     vec4 mcbTint = mcbMap >= 2 && mcbMap < 6 && mcbPicture.a < 1.0 ? mcbViewTint : vec4(0.0);
                     float mcbAlpha = 1.0 - (1.0 - mcbPicture.a) * (1.0 - mcbTint.a);

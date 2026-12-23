@@ -284,6 +284,26 @@ public final class Palette {
         return hi;
     }
 
+    /** A card's tick for none, and the zoom it carries times this. */
+    public static final int NO_STAMP = 50000, CARD_ZOOM = 8192;
+
+    /**
+     * A HI map marked as part of the card of spot [spot] of aimed map number [map] ({@code AimCards}), one of [w] × [h]
+     * pixels whose pixel ([x], [y]) is this map's third row's first: as {@link #markLayer}'s but its view's columns 0, which
+     * none has, then the map's number and below them the spot and how it is (0 hidden, 1 open, 2 closing); [speed] and [side] as there; the place in
+     * the card; the card's size; the zoom it glides from and to; and the ticks (of a day's 24000, or {@link #NO_STAMP}) that
+     * glide starts, the card started to open or close, and light starts to run over it. Marked in place.
+     */
+    public byte[] markCard(byte[] hi, int map, int spot, int state, int speed, int side, int x, int y, int w, int h,
+                           double zoomFrom, double zoomTo, int glides, int since, int pulse) {
+        markLayer(hi, 0, map, 0, 0, speed, side, 0, new int[]{x, y, w, h},
+                new int[]{(int) Math.round(zoomFrom * CARD_ZOOM), (int) Math.round(zoomTo * CARD_ZOOM), glides, since});
+        hi[130] = symbolId[spot];
+        hi[131] = symbolId[state];
+        edge(hi, 14, pulse);
+        return hi;
+    }
+
     private void rect(byte[] hi, int x, int[] r) {
         edge(hi, x, r[0]);
         edge(hi, 128 + x, r[1]);

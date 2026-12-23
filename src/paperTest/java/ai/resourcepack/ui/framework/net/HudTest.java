@@ -183,6 +183,21 @@ class HudTest {
         assertEquals(keptAdd.getClass(), back.get(0).getClass());
     }
 
+    /** BetterHud's, after MC GUI alone was reloaded: told to hide, it empties its bar once, and that has to arrive. */
+    @Test
+    void aBarFromBeforeThisWasThereIsLeftToItsPlugin() throws ReflectiveOperationException {
+        ServerBossEvent before = bar("hud");
+        hide();
+        sent();
+        var emptied = ClientboundBossEventPacket.createUpdateNamePacket(before);
+        channel.writeOutbound(emptied);
+        assertEquals(List.of(emptied), sent());
+        ServerBossEvent known = bar("another");
+        channel.writeOutbound(ClientboundBossEventPacket.createAddPacket(known));
+        channel.writeOutbound(ClientboundBossEventPacket.createUpdateNamePacket(known));
+        assertEquals(List.of(), sent(), "one added at the page is hidden as ever");
+    }
+
     @Test
     void actionBarsAreDroppedAtAPageApartFromMCGUIsOwn() {
         hud = hud(ALL);
