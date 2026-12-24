@@ -70,6 +70,11 @@ public final class Pipeline {
         }
     }
 
+    /** Players whose own client is told they are invisible, with their entity ids (see {@link #unseen}). */
+    private final Map<UUID, Integer> unseen = new ConcurrentHashMap<>();
+    /** By entity id, the players everyone else sees standing still, and the packet that puts them there (see {@link #still}). */
+    private final Map<Integer, Object> still = new ConcurrentHashMap<>();
+
     /** Each connection's HUD watcher, once it is in (see {@link #trackHud}). */
     private final Map<UUID, Hud> huds = new ConcurrentHashMap<>();
 
@@ -171,6 +176,39 @@ public final class Pipeline {
     public void hold(Player player, boolean on) {
         if (on) held.put(player.getUniqueId(), new Held(player.getEntityId()));
         else held.remove(player.getUniqueId());
+    }
+
+    /**
+     * While [on], [player]'s own client is told they are invisible, whatever the server sends, and draws no first-person
+     * arm. Nobody else is told, and the server does not know: they are there for everyone, mobs included. Needs the
+     * handler {@link #filter} puts in.
+     */
+    public void unseen(Player player, boolean on) {
+        if (on) unseen.put(player.getUniqueId(), player.getEntityId());
+        else if (unseen.remove(player.getUniqueId()) == null) return;
+        if (player.isOnline()) nms.resendFlags(player);
+    }
+
+    /**
+     * From now on everyone else sees [player] standing at [at], looking its way, wherever a view holds them (up to a
+     * block and a half off the ground) and however their mouse turns them. Nothing if they already are, or where the
+     * server cannot be asked to say where they are afresh once it ends ({@link Nms#canResync}).
+     */
+    public void still(Player player, org.bukkit.Location at) {
+        if (!nms.canResync()) return;
+        Object there = nms.positionSync(player.getEntityId(), at, ((org.bukkit.entity.Entity) player).isOnGround());
+        if (still.putIfAbsent(player.getEntityId(), there) != null) return;
+        for (Player other : org.bukkit.Bukkit.getOnlinePlayers()) if (other != player) filter(other);
+    }
+
+    /** Ends {@link #still}: the server's next update puts them where they are. */
+    public void moving(Player player) {
+        if (still.remove(player.getEntityId()) != null) nms.resync(player);
+    }
+
+    /** [player] has joined: what {@link #still} keeps from everyone is kept from them too. */
+    public void joined(Player player) {
+        if (!still.isEmpty()) filter(player);
     }
 
     /**
@@ -597,6 +635,18 @@ public final class Pipeline {
                 promise.trySuccess();
                 return;
             }
+            if (!still.isEmpty()) {
+                int moved = nms.movedEntity(msg);
+                Object there = still.get(moved >= 0 ? moved : nms.turnedHead(msg));
+                if (there != null) {
+                    // A sync is also what someone who has just come near is sent: they are put where everyone sees them.
+                    if (nms.isPositionSync(msg)) ctx.write(there, promise);
+                    else promise.trySuccess();
+                    return;
+                }
+            }
+            Integer self = unseen.get(id);
+            if (self != null) msg = nms.invisible(msg, self);
             if (particlesHidden.contains(id) && nms.onlyParticles(msg)) {
                 promise.trySuccess();
                 return;

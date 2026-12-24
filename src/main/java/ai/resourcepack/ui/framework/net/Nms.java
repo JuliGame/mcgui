@@ -150,6 +150,15 @@ public final class Nms {
     private final Object glowFrameType;            // EntityType glow_item_frame
     private final Object noMovement;               // Vec3.ZERO
     private final Object sharedFlags;              // Entity.DATA_SHARED_FLAGS_ID
+    private final int sharedFlagsId;
+    private final MethodHandle dataValueValue;     // SynchedEntityData.DataValue#value()
+    private final MethodHandle entityData, readData; // Entity#getEntityData(), SynchedEntityData#get(accessor)
+    private final MethodHandle newPositionSync;    // new ClientboundEntityPositionSyncPacket(int, PositionMoveRotation, boolean)
+    private final Class<?> rotateHeadPacket;
+    private final Field rotateHeadId;
+    /** Entity#moonrise$getTrackedEntity, TrackedEntity#serverEntity and ServerEntity#onPlayerAdd: Paper's; null without them. */
+    private final java.lang.reflect.Method trackedEntity, resync;
+    private final Field serverEntity;
     private final Object silent;                   // Entity.DATA_SILENT
     private final Object textOpacity;              // Display.TextDisplay.DATA_TEXT_OPACITY_ID
     private final MethodHandle newRemoveEntities;  // new ClientboundRemoveEntitiesPacket(int...)
@@ -263,6 +272,25 @@ public final class Nms {
                 double.class, double.class, double.class, float.class, float.class, entityType, int.class, vec3, double.class));
         noMovement = Reflect.field(vec3, "ZERO").get(null);
         sharedFlags = open(nmsEntity, "DATA_SHARED_FLAGS_ID").get(null);
+        sharedFlagsId = (int) Reflect.method(accessor, "id").invoke(sharedFlags);
+        dataValueValue = L.unreflect(Reflect.method(value, "value"));
+        entityData = L.unreflect(Reflect.method(nmsEntity, "getEntityData"));
+        readData = L.unreflect(Reflect.method(Reflect.cls("net.minecraft.network.syncher.SynchedEntityData"), "get", accessor));
+        newPositionSync = Reflect.constructor(L, positionSyncPacket, MethodType.methodType(void.class, int.class, pmr, boolean.class));
+        rotateHeadPacket = Reflect.cls(game + "ClientboundRotateHeadPacket");
+        rotateHeadId = open(rotateHeadPacket, "entityId");
+        java.lang.reflect.Method tracked = null, again = null;
+        Field tracker = null;
+        try {
+            tracked = nmsEntity.getMethod("moonrise$getTrackedEntity");
+            tracker = open(tracked.getReturnType(), "serverEntity");
+            again = tracker.getType().getMethod("onPlayerAdd");
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            again = null; // not Paper: nobody is stood still for the others (see canResync)
+        }
+        trackedEntity = tracked;
+        serverEntity = tracker;
+        resync = again;
         silent = open(nmsEntity, "DATA_SILENT").get(null);
         textOpacity = open(Reflect.cls("net.minecraft.world.entity.Display$TextDisplay"), "DATA_TEXT_OPACITY_ID").get(null);
         newRemoveEntities = Reflect.constructor(L, Reflect.cls(game + "ClientboundRemoveEntitiesPacket"), MethodType.methodType(void.class, int[].class)).asFixedArity();
@@ -730,6 +758,75 @@ public final class Nms {
             if (positionSyncPacket.isInstance(msg)) return (int) positionSyncId.invoke(msg);
             if (teleportPacket.isInstance(msg)) return (int) teleportId.invoke(msg);
             return -1;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** The entity whose head [msg] turns, or -1 if [msg] does not. */
+    int turnedHead(Object msg) {
+        return rotateHeadPacket.isInstance(msg) ? (int) get(rotateHeadId, msg) : -1;
+    }
+
+    boolean isPositionSync(Object msg) {
+        return positionSyncPacket.isInstance(msg);
+    }
+
+    /** The packet that puts entity [id] at [at], looking its way, whatever its client last knew. */
+    Object positionSync(int id, org.bukkit.Location at, boolean onGround) {
+        try {
+            Object pmr = newPositionMoveRotation.invoke(newVec3.invoke(at.getX(), at.getY(), at.getZ()), newVec3.invoke(0.0, 0.0, 0.0), at.getYaw(), at.getPitch());
+            return newPositionSync.invoke(id, pmr, onGround);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Whether {@link #resync} works here. */
+    boolean canResync() {
+        return resync != null;
+    }
+
+    /**
+     * Has the server tell everyone who sees [entity] outright where it is at its next update, rather than how far it has
+     * moved since the last: for clients that were not passed some of those moves.
+     */
+    void resync(Entity entity) {
+        if (resync == null) return;
+        try {
+            Object tracked = trackedEntity.invoke(handle(entity));
+            if (tracked != null) resync.invoke(serverEntity.get(tracked));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Sends [player] their own entity flags (on fire, sneaking, invisible...) as the server has them, through the filters. */
+    void resendFlags(Player player) {
+        try {
+            Object flags = readData.invoke(entityData.invoke(handle(player)), sharedFlags);
+            writeNow(player, List.of(make(newDataPacket, player.getEntityId(), List.of(make(dataValue, sharedFlags, flags)))), ok -> {});
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** [msg] with entity [entityId] invisible, if it is a data packet giving that entity's flags; else [msg] itself. */
+    Object invisible(Object msg, int entityId) {
+        if (!dataPacket.isInstance(msg)) return msg;
+        try {
+            if ((int) dataPacketId.invoke(msg) != entityId) return msg;
+            List<Object> out = new ArrayList<>();
+            boolean changed = false;
+            for (Object v : (List<?>) dataPacketItems.invoke(msg)) {
+                if ((int) dataValueId.invoke(v) == sharedFlagsId) {
+                    out.add(dataValue.invoke(sharedFlags, (Object) (byte) ((byte) dataValueValue.invoke(v) | 1 << 5))); // Entity.FLAG_INVISIBLE
+                    changed = true;
+                } else {
+                    out.add(v);
+                }
+            }
+            return changed ? newDataPacket.invoke(entityId, out) : msg;
         } catch (Throwable t) {
             throw rethrow(t);
         }

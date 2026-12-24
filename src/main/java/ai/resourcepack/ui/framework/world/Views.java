@@ -278,8 +278,6 @@ public final class Views implements Listener {
         final TextDisplay notice;
         final GameMode previousMode;
         final WeatherType previousWeather;
-        /** The player's own invisibility (a potion), which the view's effect replaces until they stand. */
-        final PotionEffect previousInvisibility;
         final Location returnTo;
         final PrivateView privateView;
         /** Hover layers (see {@link HoverLayers}); null without. */
@@ -373,7 +371,6 @@ public final class Views implements Listener {
             this.notice = notice;
             this.previousMode = p.getGameMode();
             this.previousWeather = p.getPlayerWeather();
-            this.previousInvisibility = p.getPotionEffect(PotionEffectType.INVISIBILITY);
             this.returnTo = returnTo;
             this.privateView = new PrivateView(wall, cameraAt, !keeps);
             this.layers = layers;
@@ -724,11 +721,10 @@ public final class Views implements Listener {
             @Override public void tickEnded() { Views.this.tickEnded(view); }
             @Override public void dropped() { Views.this.dropped(view); }
         }, view.pointerId);
-        // Hides the first-person arm; nobody else sees the seated player at all.
-        player.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, PotionEffect.INFINITE_DURATION, 0, false, false, false));
+        // Hides the first-person arm, on their client only: everyone else goes on seeing them.
+        pipeline.unseen(player, true);
         // Rain and snow are drawn between the camera and the picture: clear skies for this player only.
         player.setPlayerWeather(WeatherType.CLEAR);
-        for (Player other : Bukkit.getOnlinePlayers()) if (other != player) Threads.now(plugin, other, () -> other.hidePlayer(plugin, player));
         // A kept overlay's client starts taking the world now, while its panel is drawn and sent, so the round trip that
         // needs is over by the time the panel is there.
         // Their game is loading the pack again, on top of another plugin's that replaced its shaders: nothing of the
@@ -1323,6 +1319,7 @@ public final class Views implements Listener {
             p.setGliding(false);
             Platform.teleport(p, v.seat);
         } else {
+            pipeline.still(p, p.getLocation());
             // Mounted once there: at once, but on Folia once its teleport has finished.
             Platform.teleport(p, v.vehicle.getLocation()).thenRun(() -> Threads.now(plugin, p, () -> {
                 if (views.get(v.player) != v || !p.isOnline()) return;
@@ -1395,6 +1392,7 @@ public final class Views implements Listener {
         if (feet == null || !pipeline.filter(player)) return false;
         if (player.isInsideVehicle()) player.leaveVehicle();
         player.setGliding(false);
+        pipeline.still(player, player.getLocation());
         // Off the ground first: a client standing on it stops flying as soon as it is told it flies.
         nms.teleportKeepingRotation(player, feet.getX(), feet.getY(), feet.getZ());
         if (!held) {
@@ -1440,6 +1438,7 @@ public final class Views implements Listener {
      * for floating ({@code ServerGamePacketListenerImpl.getMaximumFlyingTicks}).
      */
     private void hold(Player player) {
+        pipeline.still(player, player.getLocation());
         for (Attribute a : HELD) {
             AttributeInstance attr = player.getAttribute(a);
             if (attr == null) continue;
@@ -1457,6 +1456,7 @@ public final class Views implements Listener {
     private void release(Player player) {
         removeModifiers(player);
         pipeline.hold(player, false);
+        pipeline.moving(player);
         if (player.isOnline()) nms.resendMovement(player);
     }
 
@@ -1847,7 +1847,7 @@ public final class Views implements Listener {
         if (trace != null && trace.of(v) && !v.revealed) trace.finish("closed (" + reason + ") before it was shown");
         pipeline.unwatch(player.getUniqueId());
         // The player first, and the content after: a content that throws must never leave them seated,
-        // invisible and hidden, with the view already gone so that nothing could close it again.
+        // with the view already gone so that nothing could close it again.
         if (player.isOnline() && v.vehicle != null) {
             nms.setCamera(player, player);
             v.vehicle.removePassenger(player);
@@ -1858,18 +1858,11 @@ public final class Views implements Listener {
         if (player.isOnline() && player.getWorld() == v.wall.world && !v.sentAway) Platform.teleport(player, v.returnTo);
         // On their own thread: on Folia a player sent far away is in another region than the seat's entities now.
         for (Entity e : v.entities()) Threads.now(plugin, e, e::remove);
-        PotionEffect own = v.previousInvisibility;
-        if (own != null && !own.isInfinite()) {
-            // Sitting does not stop its clock.
-            int left = own.getDuration() - (Platform.tick() - v.openedAt);
-            own = left > 0 ? new PotionEffect(own.getType(), left, own.getAmplifier(), own.isAmbient(), own.hasParticles(), own.hasIcon()) : null;
-        }
-        restore(player, v.previousMode, own);
+        restore(player, v.previousMode);
         if (v.heldSlot >= 0 && player.isOnline()) player.getInventory().setHeldItemSlot(v.heldSlot);
         if (v.previousWeather != null) player.setPlayerWeather(v.previousWeather);
         else player.resetPlayerWeather();
-        // Players still seated stay hidden from everyone (see open), whatever this view hid of them.
-        v.privateView.close(plugin, player, e -> e instanceof Player other && views.containsKey(other.getUniqueId()));
+        v.privateView.close(plugin, player);
         v.wall.despawn();
         if (v.layers != null) v.layers.wall.despawn();
         if (v.cards != null) v.cards.wall.despawn();
@@ -1897,13 +1890,10 @@ public final class Views implements Listener {
         plugin.getLogger().log(Level.WARNING, "A view's content failed " + when, e);
     }
 
-    /** [invisibility] is the player's own, put back after the view's; null for none. */
-    private void restore(Player player, GameMode mode, PotionEffect invisibility) {
+    private void restore(Player player, GameMode mode) {
         player.setGameMode(mode);
-        player.removePotionEffect(PotionEffectType.INVISIBILITY);
-        if (invisibility != null) player.addPotionEffect(invisibility);
+        pipeline.unseen(player, false);
         player.getPersistentDataContainer().remove(seatKey);
-        for (Player other : Bukkit.getOnlinePlayers()) Threads.now(plugin, other, () -> other.showPlayer(plugin, player));
         pipeline.conceal(player, false);
         pipeline.showHud(player);
         pipeline.hideParticles(player, false);
@@ -1952,7 +1942,7 @@ public final class Views implements Listener {
         return v != null && v.revealed ? v : null;
     }
 
-    /** On join: undo a view the server crashed out of, and hide everyone currently seated. */
+    /** On join: undo a view the server crashed out of. */
     @EventHandler
     public void onJoin(PlayerJoinEvent e) {
         Player player = e.getPlayer();
@@ -1966,8 +1956,10 @@ public final class Views implements Listener {
             } catch (IllegalArgumentException ex) {
                 gm = GameMode.SURVIVAL;
             }
-            // Their own invisibility is not known here: it was only kept in memory, which the crash lost.
-            restore(player, gm, null);
+            // Versions before 0.8.7 made them invisible with an effect that never ends, which a crash saved with them.
+            PotionEffect left = player.getPotionEffect(PotionEffectType.INVISIBILITY);
+            if (left != null && left.isInfinite()) player.removePotionEffect(PotionEffectType.INVISIBILITY);
+            restore(player, gm);
         }
         String back = player.getPersistentDataContainer().get(returnKey, PersistentDataType.STRING);
         if (back != null) {
@@ -1975,10 +1967,7 @@ public final class Views implements Listener {
             if (to != null) Platform.teleport(player, to);
             player.getPersistentDataContainer().remove(returnKey);
         }
-        for (ViewImpl v : views.values()) {
-            Player seated = Bukkit.getPlayer(v.player);
-            if (seated != null) player.hidePlayer(plugin, seated);
-        }
+        pipeline.joined(player);
     }
 
     @EventHandler
