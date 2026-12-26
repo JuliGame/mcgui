@@ -284,6 +284,8 @@ public final class Views implements Listener {
         final LayerSet layers;
         /** An {@link AimContent}'s map, piece by piece; null for any other content. */
         AimPieces pieces;
+        /** Degrees the client is being turned with a fold's opening: its rotations from before it has are that much short. */
+        float sliding;
         /** Pieces of maps shown before, on their client until the ones after them surely are (see scene). */
         final List<TextDisplay> leaving = new ArrayList<>();
         /** What hangs beside the pieces' spots, and its {@code changes()} the client's frames last matched. */
@@ -435,9 +437,9 @@ public final class Views implements Listener {
         /** The cursor on spot [spot], or on the map's middle if negative, and the seat facing it: before the player sits, that is all it takes. */
         private void lookAt(int spot) {
             AimMap map = pieces.map();
-            AimMap.Spot s = spot < 0 ? null : map.spots().get(spot);
-            cursorX = canvas.width() / 2.0 + (s == null ? 0 : (s.x() - map.middleX()) * AimMap.MOUSE_SCALE);
-            cursorY = canvas.height() / 2.0 + (s == null ? 0 : (s.y() - map.middleY()) * AimMap.MOUSE_SCALE);
+            double[] s = spot < 0 ? null : map.place(spot, pieces.open());
+            cursorX = canvas.width() / 2.0 + (s == null ? 0 : (s[0] - map.middleX()) * AimMap.MOUSE_SCALE);
+            cursorY = canvas.height() / 2.0 + (s == null ? 0 : (s[1] - map.middleY()) * AimMap.MOUSE_SCALE);
             seat.setYaw(refYaw + (float) ((cursorX - canvas.width() / 2.0) / speed));
             seat.setPitch((float) ((cursorY - canvas.height() / 2.0) / speed));
             pointerMoved = true;
@@ -479,7 +481,7 @@ public final class Views implements Listener {
         @Override
         public void aimAt(int spot) {
             Player p = player();
-            if (pieces == null || closed || p == null || spot >= pieces.map().spots().size()) return;
+            if (pieces == null || closed || p == null || spot >= pieces.map().count(pieces.open())) return;
             synchronized (this) {
                 lookAt(spot);
                 if (!revealed) return;
@@ -487,6 +489,52 @@ public final class Views implements Listener {
                 pipeline.sendNow(player, nms.rotate(seat.getYaw(), false, seat.getPitch(), false));
                 pipeline.afterClientCaughtUp(p, serverTurns::incrementAndGet);
             }
+        }
+
+        @Override
+        public void unfold(int fold) {
+            Player p = player();
+            if (pieces == null || closed || p == null || fold == pieces.open()) return;
+            if (fold < -1 || fold >= pieces.map().folds().size()) throw new IllegalArgumentException("no fold " + fold);
+            synchronized (this) {
+                // Its spot comes back from where the one open had moved it, and the player's aim with it.
+                double by = AimMap.MOUSE_SCALE * pieces.map().slides(pieces.open(), fold);
+                pieces.unfold(fold, wall.world.getGameTime());
+                if (by == 0 || !revealed) {
+                    sendPieces(List.of());
+                    return;
+                }
+                cursorX += by;
+                float turn = (float) (by / speed);
+                turnYaw += turn;
+                lastYaw = wrap(lastYaw + turn);
+                sliding += turn;
+                serverTurns.incrementAndGet();
+                sendPieces(List.of(nms.rotate(turn, true, 0f, true)));
+                pipeline.afterClientCaughtUp(p, () -> {
+                    synchronized (this) {
+                        sliding = 0;
+                    }
+                    serverTurns.incrementAndGet();
+                });
+            }
+        }
+
+        @Override
+        public int unfolded() {
+            return pieces == null ? -1 : pieces.open();
+        }
+
+        /** What changed of the pieces, and [more], in one go: between two of the client's frames. */
+        private void sendPieces(List<Object> more) {
+            if (!revealed) return;
+            List<Object> packets = new java.util.ArrayList<>();
+            for (TextDisplay d : pieces.all()) {
+                Object changes = nms.changes(d);
+                if (changes != null) packets.add(changes);
+            }
+            packets.addAll(more);
+            if (!packets.isEmpty()) pipeline.sendNow(player, nms.bundle(packets));
         }
 
         @Override
@@ -1035,6 +1083,7 @@ public final class Views implements Listener {
         if (v.cards != null) {
             v.cards.tick(v.wall.world.getGameTime());
             v.pieces.lines();
+            if (v.pieces.settle(v.wall.world.getGameTime())) v.sendPieces(List.of());
             int changes = v.cards.changes();
             if (v.revealed && changes != v.cardsFramed) {
                 boolean[] framed = v.cards.framed();
@@ -1582,6 +1631,11 @@ public final class Views implements Listener {
         // The shader sees the turn only within ±180°; the turn back past an edge goes by the whole turn
         // (the same angle, give or take whole turns, nearest to where the last rotation left it), so a
         // flick right round the back is still undone the way it went.
+        if (v.sliding != 0) {
+            float slid = wrap(yaw + v.sliding);
+            if (Math.abs(wrap(yaw - v.lastYaw)) < Math.abs(wrap(slid - v.lastYaw))) v.sliding = 0;
+            else yaw = slid;
+        }
         double turn = wrap(yaw - v.refYaw);
         sendTurnHint(v, turn);
         v.turnYaw = v.primed ? turn + 360 * Math.round((v.turnYaw + wrap(yaw - v.lastYaw) - turn) / 360) : turn;

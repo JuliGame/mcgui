@@ -152,7 +152,7 @@ public final class Nms {
     private final Object sharedFlags;              // Entity.DATA_SHARED_FLAGS_ID
     private final int sharedFlagsId;
     private final MethodHandle dataValueValue;     // SynchedEntityData.DataValue#value()
-    private final MethodHandle entityData, readData; // Entity#getEntityData(), SynchedEntityData#get(accessor)
+    private final MethodHandle entityData, readData, packDirty; // Entity#getEntityData(), SynchedEntityData#get(accessor)
     private final MethodHandle newPositionSync;    // new ClientboundEntityPositionSyncPacket(int, PositionMoveRotation, boolean)
     private final Class<?> rotateHeadPacket;
     private final Field rotateHeadId;
@@ -276,6 +276,7 @@ public final class Nms {
         dataValueValue = L.unreflect(Reflect.method(value, "value"));
         entityData = L.unreflect(Reflect.method(nmsEntity, "getEntityData"));
         readData = L.unreflect(Reflect.method(Reflect.cls("net.minecraft.network.syncher.SynchedEntityData"), "get", accessor));
+        packDirty = L.unreflect(Reflect.method(Reflect.cls("net.minecraft.network.syncher.SynchedEntityData"), "packDirty"));
         newPositionSync = Reflect.constructor(L, positionSyncPacket, MethodType.methodType(void.class, int.class, pmr, boolean.class));
         rotateHeadPacket = Reflect.cls(game + "ClientboundRotateHeadPacket");
         rotateHeadId = open(rotateHeadPacket, "entityId");
@@ -644,6 +645,19 @@ public final class Nms {
     /** The packet that sets text display [id]'s text opacity to [opacity] (unsigned) on one client only. */
     public Object textOpacity(int id, int opacity) {
         return make(newDataPacket, id, List.of(make(dataValue, textOpacity, (byte) opacity)));
+    }
+
+    /**
+     * The packet of all that changed of [entity] since its tracker last looked, which now will not send it; null for
+     * nothing. For one that only the player it is sent to can see.
+     */
+    public Object changes(Entity entity) {
+        try {
+            Object values = packDirty.invoke(entityData.invoke(handle(entity)));
+            return values == null ? null : newDataPacket.invoke(entity.getEntityId(), (List<?>) values);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     /** The packet that takes entities [ids] off a client. */

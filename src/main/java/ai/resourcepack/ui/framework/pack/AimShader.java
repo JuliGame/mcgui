@@ -33,6 +33,12 @@ public final class AimShader {
     public static final int TICKS = 60, DONE = 63;
     /** Ticks a line takes to run out, its card after it to unfold, and light to run over both ({@code AimCards.pulse}); all goes back twice as fast. */
     public static final int LINE = 3, UNFOLD = 5, PULSE = 12;
+    /** What is written over a fold's spot. */
+    public static final int COUNT = 7;
+    /** Ticks a fold takes to open, its spots out of the one that holds them and the rest over to make room. */
+    public static final int FOLD = 8;
+    /** Half a piece's width over the display, in blocks: {@link #FOLD_LEAST}, and a step for each of {@link #fold}. */
+    public static final double FOLD_LEAST = 0.25, FOLD_STEP = 1 / 8192.0;
     /** What text.fsh gets a piece's code from, in vertexColor's alpha; under {@link Shaders#ENCODED_VIEW}. */
     private static final int ENCODED = 1024;
     /** The clock of the energy, a second, and how many of its steps fit. */
@@ -53,6 +59,19 @@ public final class AimShader {
     /** A wire's look: 0 for none, 1 lit, then how far along its colour has come. */
     public static int flow(float flow) {
         return flow < 0 ? 0 : flow > 1 ? 1 : 2 + Math.round(flow * 61);
+    }
+
+    /** Fold [to] opens in place of [from] (-1 for none) since tick [stamp] of {@link #TICKS} ({@link #DONE}: long since), as one number. */
+    public static int fold(int from, int to, int stamp) {
+        return ((from + 1) * 32 + to + 1) * 64 + stamp;
+    }
+
+    /** {@link #fold} of a map with none open. */
+    public static final int FLAT = fold(-1, -1, 60);
+
+    /** Half a piece's width that says [fold]. */
+    public static double foldWidth(int fold) {
+        return FOLD_LEAST + fold * FOLD_STEP;
     }
 
     private static int[] padded(List<Integer> words) {
@@ -79,6 +98,7 @@ public final class AimShader {
         if (aims.maps.isEmpty()) return "";
         List<Size> sizes = new ArrayList<>();
         List<List<Integer>> spots = new ArrayList<>(), wires = new ArrayList<>();
+        List<List<Integer>> folds = new ArrayList<>();
         List<Integer> maps = new ArrayList<>();
         for (AimMap m : aims.maps) {
             List<Integer> s = new ArrayList<>(), w = new ArrayList<>();
@@ -89,18 +109,30 @@ public final class AimShader {
                 s.add(p.x() - m.middleX() + 2048 << 20 | p.y() - m.middleY() + 2048 << 8 | sizes.indexOf(size));
             }
             for (AimMap.Wire p : m.wires()) w.add(p.from() << 7 | p.to());
+            List<Integer> f = new ArrayList<>();
+            for (AimMap.Fold p : m.folds()) {
+                AimMap.Spot in = p.inner().get(0);
+                Size size = new Size(in.width(), in.height(), in.shape(), in.pad());
+                if (!sizes.contains(size)) sizes.add(size);
+                if (sizes.size() > 256) throw new IllegalArgumentException("over 256 sizes of spot");
+                f.add(sizes.indexOf(size) << 17 | p.rows() << 14 | p.inner().size() << 7 | p.spot());
+            }
+            folds.add(f);
             spots.add(s);
             wires.add(w);
             maps.add(m.reachX() << 21 | m.reachY() << 10 | m.hue() / 2 << 2);
         }
         List<Integer> counts = aims.maps.stream().map(m -> m.spots().size()).toList();
-        return (table("mcb_aim_spot", spots) + table("mcb_aim_wire", wires)
+        return (table("mcb_aim_spot", spots) + table("mcb_aim_wire", wires) + table("mcb_aim_fold", folds)
                 + "uint mcb_aim_map(uint i) {\n" + Shaders.selectTree(padded(maps)) + "}\n"
                 + "uint mcb_aim_count(uint i) {\n" + Shaders.selectTree(padded(counts)) + "}\n"
                 + "uint mcb_aim_sizes(uint i) {\n" + Shaders.selectTree(padded(sizes.stream().map(s -> s.w() << 16 | s.h() << 8 | s.pad() << 2 | s.shape().ordinal()).toList())) + "}\n"
                 + cards(VERTEX)).replace("@RED@", String.valueOf(RED)).replace("@ZOOM@", String.format(Locale.ROOT, "%.1f", 1 / ZOOM))
                 .replace("@SCALE@", String.format(Locale.ROOT, "%.4f", AimMap.MOUSE_SCALE))
                 .replace("@HALF@", (AimContent.ROWS * 64) + ".0").replace("@REACH@", AimMap.REACH + ".0").replace("@FADE@", AimMap.FADE + ".0")
+                .replace("@FOLDLEAST@", String.format(Locale.ROOT, "%.4f", FOLD_LEAST)).replace("@FOLDSTEPS@", String.format(Locale.ROOT, "%.1f", 1 / FOLD_STEP))
+                .replace("@FOLDTICKS@", FOLD + ".0").replace("@FOLDSTEP@", AimMap.FOLD_STEP + ".0").replace("@FOLDGAP@", AimMap.FOLD_GAP + ".0")
+                .replace("@COUNTW@", AimMap.COUNT_WIDTH / 2 + ".0").replace("@COUNTH@", AimMap.COUNT_HEIGHT / 2 + ".0")
                 .replace("@BPIXEL@", AimMap.BACKDROP_PIXEL + ".0").replace("@BSIDE@", AimMap.BACKDROP_SIDE + ".0")
                 .replace("@ENCODED@", String.valueOf(ENCODED)).replace("@STEPS@", (1200 * STEPS) + ".0");
     }
@@ -138,18 +170,72 @@ public final class AimShader {
 
     private static final String VERTEX = """
 
-            // Spot [i] of a map: its middle from the map's, and half its width and height; its shape, and its picture's pad times 4.
-            vec4 mcb_aim_place(uint map, uint i, out int shape) {
+            // The fold that is open or opens, how many spots it holds, how many to a column, and the size of them; 0 for none.
+            uint mcbFoldCount = 0u, mcbFoldRows = 1u, mcbFoldSize = 0u;
+            // Where its spot is, how far it has opened, and how much room it makes; and of the one it takes the place of, where its
+            // spot is, how much room it still has, and whether the opening one's spot was moved over by it.
+            vec2 mcbFoldAt = vec2(0.0);
+            float mcbFoldOpen = 0.0, mcbFoldRoom = 0.0, mcbUnfoldAt = 0.0, mcbUnfoldRoom = 0.0, mcbUnfoldMoved = 0.0;
+
+            vec2 mcb_aim_base(uint map, uint i) {
                 uint w = mcb_aim_spot(map, i);
-                uint s = mcb_aim_sizes(w & 255u);
+                return vec2(float(w >> 20) - 2048.0, float((w >> 8) & 4095u) - 2048.0);
+            }
+
+            // Sets them from AimShader.fold's three: before any of a map's places is asked for.
+            void mcb_aim_unfold(uint map, uint from, uint to, float stamp) {
+                float since = stamp > 59.5 ? 1.0e6 : mod(GameTime * 24000.0 - stamp, 60.0);
+                if (since > 50.0 && since < 60.0) since = 0.0;
+                float left = 1.0 - clamp(since / @FOLDTICKS@, 0.0, 1.0);
+                left = left * left * left;
+                if (to > 0u) {
+                    uint f = mcb_aim_fold(map, to - 1u);
+                    mcbFoldCount = (f >> 7) & 127u;
+                    mcbFoldRows = max((f >> 14) & 7u, 1u);
+                    mcbFoldSize = f >> 17;
+                    mcbFoldAt = mcb_aim_base(map, f & 127u);
+                    mcbFoldOpen = 1.0 - left;
+                    mcbFoldRoom = float((mcbFoldCount + mcbFoldRows - 1u) / mcbFoldRows) * @FOLDSTEP@ * mcbFoldOpen;
+                }
+                if (from > 0u) {
+                    uint f = mcb_aim_fold(map, from - 1u);
+                    uint rows = max((f >> 14) & 7u, 1u);
+                    mcbUnfoldAt = mcb_aim_base(map, f & 127u).x;
+                    mcbUnfoldRoom = float((((f >> 7) & 127u) + rows - 1u) / rows) * @FOLDSTEP@ * left;
+                    mcbUnfoldMoved = to > 0u && mcbFoldAt.x < mcbUnfoldAt ? 1.0 : 0.0;
+                }
+            }
+
+            // How many spots there are, the open fold's last.
+            uint mcb_aim_all(uint map) { return mcb_aim_count(map) + mcbFoldCount; }
+
+            // Spot [i] of a map: its middle from the map's, and half its width and height; its shape, and its picture's pad times 4.
+            // AimMap.place is this, once all has opened. While it does, the opening fold's own spot stays where it is.
+            vec4 mcb_aim_place(uint map, uint i, out int shape) {
+                uint own = mcb_aim_count(map);
+                uint s;
+                vec2 at;
+                if (i < own) {
+                    uint w = mcb_aim_spot(map, i);
+                    s = mcb_aim_sizes(w & 255u);
+                    at = vec2(float(w >> 20) - 2048.0, float((w >> 8) & 4095u) - 2048.0);
+                    float x = at.x;
+                    if (x < mcbFoldAt.x) at.x -= mcbFoldRoom;
+                    at.x -= mcbUnfoldRoom * ((x < mcbUnfoldAt ? 1.0 : 0.0) - mcbUnfoldMoved);
+                } else {
+                    s = mcb_aim_sizes(mcbFoldSize);
+                    uint k = i - own, column = k / mcbFoldRows;
+                    float high = float(min(mcbFoldRows, mcbFoldCount - min(mcbFoldCount, column * mcbFoldRows)));
+                    at = mcbFoldAt + vec2(-@FOLDGAP@ - float(column) * @FOLDSTEP@, (float(k - column * mcbFoldRows) - (high - 1.0) * 0.5) * @FOLDSTEP@) * mcbFoldOpen;
+                }
                 shape = int(s & 255u);
-                return vec4(float(w >> 20) - 2048.0, float((w >> 8) & 4095u) - 2048.0, float(s >> 16) * 0.5, float((s >> 8) & 255u) * 0.5);
+                return vec4(at, float(s >> 16) * 0.5, float((s >> 8) & 255u) * 0.5);
             }
 
             // Which spot is picked with the aim at [aim], and by how much: nothing is at 0 or less. AimMap.pick is this.
             float mcb_aim_near(uint map, vec2 aim, out uint which) {
                 float best = 1.0e6, second = 1.0e6;
-                uint count = mcb_aim_count(map);
+                uint count = mcb_aim_all(map);
                 which = 0u;
                 int shape;
                 for (uint k = 0u; k < count; k++) {
@@ -196,8 +282,11 @@ public final class AimShader {
                 card = ivec4(0);
                 uint map = uint(mcb_symbol(ivec2(3, 0))), me = uint(mcb_symbol(ivec2(2, 1)));
                 int state = mcb_symbol(ivec2(3, 1));
-                if (state == 0 || me >= mcb_aim_count(map)) return 0;
+                if (state == 0) return 0;
                 int flags = mcb_symbol(ivec2(5, 1));
+                uint fold = uint(mcb_layer_edge(14, 1));
+                mcb_aim_unfold(map, uint(flags >> 2), fold >> 6, float(fold & 63u));
+                if (me >= mcb_aim_all(map)) return 0;
                 float speed = float((mcb_symbol(ivec2(4, 0)) * @SYMBOLS@ + mcb_symbol(ivec2(5, 0))) * @SYMBOLS@ + mcb_symbol(ivec2(4, 1))) / @LAYERSPEED@;
                 vec3 axis = (flags & 2) == 0 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
                 vec2 aim = mcb_aim_aim(map, (flags & 1) == 1 ? -axis : axis, speed);
@@ -223,7 +312,7 @@ public final class AimShader {
 
             void mcb_aim_vertex() {
                 ivec4 c = ivec4(round(Color * 255.0));
-                if (c.r != @RED@ || c.a < 64 || c.a >= 128 || (c.a & 31) >= 28) return;
+                if (c.r != @RED@ || c.a < 64 || c.a >= 128) return;
                 int flagged = mcb_flag_axis();
                 gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
                 if (flagged != 0 && flagged != 2) return;
@@ -236,6 +325,11 @@ public final class AimShader {
                 vec3 right = vec3(-ahead.z, 0.0, ahead.x);
                 vec2 corner = vec2(dot(Position, right) < 0.0 ? -1.0 : 1.0, Position.y > 0.0 ? -1.0 : 1.0);
                 float zoom = abs(Position.y) * @ZOOM@;
+
+                if (role != 3) {
+                    uint fold = uint(max(round((abs(dot(Position, right)) - @FOLDLEAST@) * @FOLDSTEPS@), 0.0));
+                    mcb_aim_unfold(map, fold >> 11, (fold >> 6) & 31u, float(fold & 63u));
+                }
 
                 float hue = float((mcb_aim_map(map) >> 2) & 255u);
                 vec2 aim = mcb_aim_aim(map, ahead, (abs(along) - 0.5) * 512.0);
@@ -276,6 +370,14 @@ public final class AimShader {
                     layer = pick > 0.0 ? 4.0 : 2.0;
                     texCoord0 = p;
                     vertexColor.rgb = vec3(s.zw * 2.0 + ticks, float(look * 4 + (shape & 3)) * 256.0 + hue);
+                } else if (role == 7) {
+                    // What is written over a fold's spot.
+                    int shape;
+                    vec4 s = mcb_aim_place(map, me, shape);
+                    at = (s.xy - aim + (vec2(0.0, -s.w - @COUNTH@ + 2.0) + corner * vec2(@COUNTW@, @COUNTH@)) * (1.0 + 0.22 * pick)) * zoom;
+                    layer = 7.0;
+                    vertexColor.rg = vec2(1.0, 0.0);
+                    role = 0;
                 } else if (role > 3) {
                     // The line from a spot to its card.
                     int shape;

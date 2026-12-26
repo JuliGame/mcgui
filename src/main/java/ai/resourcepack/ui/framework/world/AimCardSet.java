@@ -85,6 +85,7 @@ final class AimCardSet implements AimCards {
     /** The latest picture asked for, by spot: one worked out later but asked for before is dropped. */
     private final Map<Integer, Long> asked = new HashMap<>();
     private long asks;
+    private int fold = AimShader.FLAT;
     private int map, speed, now, glides = Palette.NO_STAMP, pulses = Palette.NO_STAMP;
     private double from, to;
     /** The spot that is open, and the one closing; -1 for none. */
@@ -99,7 +100,7 @@ final class AimCardSet implements AimCards {
         this.side = side;
         byte[] empty = new byte[Canvas.TILE];
         palette.encodeHi(new byte[Canvas.TILE * 3], 128, 0, 0, empty, true);
-        palette.markCard(empty, 0, 0, HIDDEN, 0, side, 0, 0, 0, 0, 1, 1, Palette.NO_STAMP, Palette.NO_STAMP, Palette.NO_STAMP);
+        palette.markCard(empty, 0, 0, HIDDEN, 0, side, 0, 0, 0, 0, 1, 1, Palette.NO_STAMP, Palette.NO_STAMP, Palette.NO_STAMP, AimShader.FLAT);
         Map<Integer, byte[]> all = new HashMap<>();
         for (int i = 0; i < MAPS; i++) {
             free[i] = true;
@@ -123,6 +124,7 @@ final class AimCardSet implements AimCards {
         this.map = map;
         this.speed = (int) Math.round(speed * Shaders.LAYER_SPEED_SCALE);
         from = to = zoom;
+        fold = AimShader.FLAT;
         glides = Palette.NO_STAMP;
         asked.clear();
         opened = closed = -1;
@@ -140,6 +142,13 @@ final class AimCardSet implements AimCards {
         from += (to - from) * done;
         to = zoom;
         glides = now;
+        mark();
+    }
+
+    /** The map's folds are as [fold] says ({@link AimShader#fold}) now. */
+    synchronized void fold(int fold) {
+        if (fold == this.fold) return;
+        this.fold = fold;
         mark();
     }
 
@@ -313,7 +322,7 @@ final class AimCardSet implements AimCards {
         for (int k = 0; k < c.slots.length; k++) {
             int[] at = c.picture.places()[k];
             byte[] m = palette.markCard(c.picture.tiles()[k].clone(), map, spot, c.state, speed, side, at[0], at[1] - DOWN, c.w, c.h,
-                    from, to, glides, c.since, c.state == OPEN ? pulses : Palette.NO_STAMP);
+                    from, to, glides, c.since, c.state == OPEN ? pulses : Palette.NO_STAMP, fold);
             shown[c.slots[k]] = m;
             given.put(c.slots[k], m);
         }
@@ -323,7 +332,7 @@ final class AimCardSet implements AimCards {
         for (int i : c.slots) {
             free[i] = true;
             byte[] off = shown[i].clone();
-            palette.markCard(off, map, 0, HIDDEN, speed, side, 0, 0, 0, 0, 1, 1, Palette.NO_STAMP, Palette.NO_STAMP, Palette.NO_STAMP);
+            palette.markCard(off, map, 0, HIDDEN, speed, side, 0, 0, 0, 0, 1, 1, Palette.NO_STAMP, Palette.NO_STAMP, Palette.NO_STAMP, AimShader.FLAT);
             shown[i] = off;
             given.put(i, off);
         }

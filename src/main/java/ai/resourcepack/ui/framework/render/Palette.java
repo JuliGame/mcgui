@@ -292,15 +292,17 @@ public final class Palette {
      * pixels whose pixel ([x], [y]) is this map's third row's first: as {@link #markLayer}'s but its view's columns 0, which
      * none has, then the map's number and below them the spot and how it is (0 hidden, 1 open, 2 closing); [speed] and [side] as there; the place in
      * the card; the card's size; the zoom it glides from and to; and the ticks (of a day's 24000, or {@link #NO_STAMP}) that
-     * glide starts, the card started to open or close, and light starts to run over it. Marked in place.
+     * glide starts, the card started to open or close, and light starts to run over it; and {@code AimShader.fold}, its first
+     * part where a layer has its priority, the rest where its turn hint. Marked in place.
      */
     public byte[] markCard(byte[] hi, int map, int spot, int state, int speed, int side, int x, int y, int w, int h,
-                           double zoomFrom, double zoomTo, int glides, int since, int pulse) {
-        markLayer(hi, 0, map, 0, 0, speed, side, 0, new int[]{x, y, w, h},
+                           double zoomFrom, double zoomTo, int glides, int since, int pulse, int fold) {
+        markLayer(hi, 0, map, 0, 0, speed, side, fold >> 11, new int[]{x, y, w, h},
                 new int[]{(int) Math.round(zoomFrom * CARD_ZOOM), (int) Math.round(zoomTo * CARD_ZOOM), glides, since});
         hi[130] = symbolId[spot];
         hi[131] = symbolId[state];
         edge(hi, 14, pulse);
+        edge(hi, 142, fold & 2047);
         return hi;
     }
 

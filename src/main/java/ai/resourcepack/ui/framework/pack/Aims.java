@@ -37,8 +37,8 @@ public final class Aims {
     public static final int CROSS_SIDE = 48, BLOCK_SIDE = 8;
     private static final int FIRST = 0xE010, LAST = 0xF8FF;
 
-    /** Where a pack has a map: its number, its print, and each spot's pictures' glyphs. */
-    public record Placed(int number, String print, int[][] glyphs, int backdrop) {}
+    /** Where a pack has a map: its number, its print, its shape's (null in a pack from before shapes), each spot's pictures' glyphs, those of each fold's spots, and each fold's counts'. */
+    public record Placed(int number, String print, String shape, int[][] glyphs, int backdrop, int[][][] inner, int[][] counts) {}
 
     final List<AimMap> maps;
     final Map<String, Placed> placed = new LinkedHashMap<>();
@@ -55,7 +55,14 @@ public final class Aims {
             AimMap m = this.maps.get(n);
             int[][] glyphs = new int[m.spots().size()][];
             for (int s = 0; s < glyphs.length; s++) glyphs[s] = m.spots().get(s).looks().stream().mapToInt(i -> glyph(known, i)).toArray();
-            placed.put(m.id(), new Placed(n, m.print(), glyphs, glyph(known, m.backdrop())));
+            int[][][] inner = new int[m.folds().size()][][];
+            int[][] counts = new int[inner.length][];
+            for (int f = 0; f < inner.length; f++) {
+                AimMap.Fold fold = m.folds().get(f);
+                inner[f] = fold.inner().stream().map(s -> s.looks().stream().mapToInt(i -> glyph(known, i)).toArray()).toArray(int[][]::new);
+                counts[f] = fold.counts().stream().mapToInt(i -> glyph(known, i)).toArray();
+            }
+            placed.put(m.id(), new Placed(n, m.print(), m.shape(), glyphs, glyph(known, m.backdrop()), inner, counts));
         }
     }
 
@@ -109,18 +116,37 @@ public final class Aims {
             JsonObject o = new JsonObject();
             o.addProperty("number", p.number());
             o.addProperty("print", p.print());
+            o.addProperty("shape", p.shape());
             o.addProperty("backdrop", p.backdrop());
-            JsonArray spots = new JsonArray();
-            for (int[] glyphs : p.glyphs()) {
-                JsonArray one = new JsonArray();
-                for (int g : glyphs) one.add(g);
-                spots.add(one);
-            }
-            o.add("glyphs", spots);
+            o.add("glyphs", json(p.glyphs()));
+            JsonArray inner = new JsonArray();
+            for (int[][] fold : p.inner()) inner.add(json(fold));
+            o.add("inner", inner);
+            o.add("counts", json(p.counts()));
             all.add(id, o);
         });
         out.put(FILE, utf8(all.toString()));
         return out;
+    }
+
+    private static JsonArray json(int[][] all) {
+        JsonArray out = new JsonArray();
+        for (int[] glyphs : all) {
+            JsonArray one = new JsonArray();
+            for (int g : glyphs) one.add(g);
+            out.add(one);
+        }
+        return out;
+    }
+
+    private static int[][] glyphs(JsonArray all) {
+        int[][] glyphs = new int[all.size()][];
+        for (int s = 0; s < glyphs.length; s++) {
+            JsonArray one = all.get(s).getAsJsonArray();
+            glyphs[s] = new int[one.size()];
+            for (int i = 0; i < glyphs[s].length; i++) glyphs[s][i] = one.get(i).getAsInt();
+        }
+        return glyphs;
     }
 
     /** What {@link #FILE} says. */
@@ -129,14 +155,12 @@ public final class Aims {
         JsonObject all = JsonParser.parseString(new String(file, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
         for (Map.Entry<String, JsonElement> e : all.entrySet()) {
             JsonObject o = e.getValue().getAsJsonObject();
-            JsonArray spots = o.getAsJsonArray("glyphs");
-            int[][] glyphs = new int[spots.size()][];
-            for (int s = 0; s < glyphs.length; s++) {
-                JsonArray one = spots.get(s).getAsJsonArray();
-                glyphs[s] = new int[one.size()];
-                for (int i = 0; i < glyphs[s].length; i++) glyphs[s][i] = one.get(i).getAsInt();
-            }
-            out.put(e.getKey(), new Placed(o.get("number").getAsInt(), o.get("print").getAsString(), glyphs, o.get("backdrop").getAsInt()));
+            // A pack from before folds has neither: its print tells it apart.
+            JsonArray folds = o.has("inner") ? o.getAsJsonArray("inner") : new JsonArray();
+            int[][][] inner = new int[folds.size()][][];
+            for (int f = 0; f < inner.length; f++) inner[f] = glyphs(folds.get(f).getAsJsonArray());
+            out.put(e.getKey(), new Placed(o.get("number").getAsInt(), o.get("print").getAsString(), o.has("shape") ? o.get("shape").getAsString() : null, glyphs(o.getAsJsonArray("glyphs")), o.get("backdrop").getAsInt(),
+                    inner, o.has("counts") ? glyphs(o.getAsJsonArray("counts")) : new int[0][]));
         }
         return out;
     }
@@ -168,50 +192,72 @@ public final class Aims {
     public byte[] save() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(1);
+        out.writeInt(2);
         out.writeInt(maps.size());
         for (AimMap m : maps) {
             out.writeUTF(m.id());
             out.writeInt(m.hue());
             image(out, m.backdrop());
             out.writeInt(m.spots().size());
-            for (AimMap.Spot s : m.spots()) {
-                out.writeInt(s.x());
-                out.writeInt(s.y());
-                out.writeUTF(s.shape().name());
-                out.writeInt(s.pad());
-                out.writeInt(s.looks().size());
-                for (BufferedImage i : s.looks()) image(out, i);
-            }
+            for (AimMap.Spot s : m.spots()) spot(out, s);
             out.writeInt(m.wires().size());
             for (AimMap.Wire w : m.wires()) {
                 out.writeInt(w.from());
                 out.writeInt(w.to());
             }
+            out.writeInt(m.folds().size());
+            for (AimMap.Fold f : m.folds()) {
+                out.writeInt(f.spot());
+                out.writeInt(f.inner().size());
+                for (AimMap.Spot s : f.inner()) spot(out, s);
+                out.writeInt(f.counts().size());
+                for (BufferedImage i : f.counts()) image(out, i);
+            }
         }
         return bytes.toByteArray();
     }
 
+    private static void spot(DataOutputStream out, AimMap.Spot s) throws IOException {
+        out.writeInt(s.x());
+        out.writeInt(s.y());
+        out.writeUTF(s.shape().name());
+        out.writeInt(s.pad());
+        out.writeInt(s.looks().size());
+        for (BufferedImage i : s.looks()) image(out, i);
+    }
+
+    private static List<AimMap.Spot> spots(DataInputStream in) throws IOException {
+        List<AimMap.Spot> spots = new ArrayList<>();
+        for (int s = in.readInt(); s > 0; s--) {
+            int x = in.readInt(), y = in.readInt();
+            AimMap.Shape shape = AimMap.Shape.valueOf(in.readUTF());
+            int pad = in.readInt();
+            spots.add(new AimMap.Spot(x, y, shape, pad, images(in)));
+        }
+        return spots;
+    }
+
+    private static List<BufferedImage> images(DataInputStream in) throws IOException {
+        List<BufferedImage> images = new ArrayList<>();
+        for (int l = in.readInt(); l > 0; l--) images.add(image(in));
+        return images;
+    }
+
     public static Aims load(byte[] saved) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(saved));
-        if (in.readInt() != 1) throw new IOException("not a list of maps this version reads");
+        int version = in.readInt();
+        if (version != 1 && version != 2) throw new IOException("not a list of maps this version reads");
         List<AimMap> maps = new ArrayList<>();
         for (int n = in.readInt(); n > 0; n--) {
             String id = in.readUTF();
             int hue = in.readInt();
             BufferedImage backdrop = image(in);
-            List<AimMap.Spot> spots = new ArrayList<>();
-            for (int s = in.readInt(); s > 0; s--) {
-                int x = in.readInt(), y = in.readInt();
-                AimMap.Shape shape = AimMap.Shape.valueOf(in.readUTF());
-                int pad = in.readInt();
-                List<BufferedImage> looks = new ArrayList<>();
-                for (int l = in.readInt(); l > 0; l--) looks.add(image(in));
-                spots.add(new AimMap.Spot(x, y, shape, pad, looks));
-            }
+            List<AimMap.Spot> spots = spots(in);
             List<AimMap.Wire> wires = new ArrayList<>();
             for (int w = in.readInt(); w > 0; w--) wires.add(new AimMap.Wire(in.readInt(), in.readInt()));
-            maps.add(new AimMap(id, hue, backdrop, spots, wires));
+            List<AimMap.Fold> folds = new ArrayList<>();
+            for (int f = version < 2 ? 0 : in.readInt(); f > 0; f--) folds.add(new AimMap.Fold(in.readInt(), spots(in), images(in)));
+            maps.add(new AimMap(id, hue, backdrop, spots, wires, folds));
         }
         return new Aims(maps);
     }

@@ -179,15 +179,16 @@ public final class ResourcePack implements AutoCloseable {
     }
 
     /**
-     * Where the pack the players are sent has [map], or null if it has it not, or not as it is now: in mode external that is
-     * the pack a pack plugin built, which is as old as its last build.
+     * Where the pack the players are sent has [map], or null if it has it not, or not in the shape it has now: in mode external
+     * that is the pack a pack plugin built, which is as old as its last build. With only its drawings changed since, players
+     * see the old ones until the next build.
      */
     public Aims.Placed placed(AimMap map) {
         // Not the lock the pack is built under: the server thread asks this.
         synchronized (liveLock) {
             look();
             Aims.Placed p = live.get(map.id());
-            return p != null && p.print().equals(map.print()) ? p : null;
+            return p != null && (p.print().equals(map.print()) || map.shape().equals(p.shape())) ? p : null;
         }
     }
 

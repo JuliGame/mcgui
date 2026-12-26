@@ -30,7 +30,28 @@ class AimsTest {
                 new AimMap.Spot(0, 0, AimMap.Shape.BOX, 4, List.of(solid(60, 0xFFFF0000), solid(60, 0xFF00FF00))),
                 new AimMap.Spot(100, -200, AimMap.Shape.TRIANGLE, 4, List.of(solid(48, 0x80123456))),
                 new AimMap.Spot(-300, -400, AimMap.Shape.OCTAGON, 0, List.of(solid(48, 0xFF654321)))),
-                List.of(new AimMap.Wire(0, 1), new AimMap.Wire(1, 2)));
+                List.of(new AimMap.Wire(0, 1), new AimMap.Wire(1, 2)),
+                List.of(new AimMap.Fold(1, inner(7), List.of(new BufferedImage(AimMap.COUNT_WIDTH, AimMap.COUNT_HEIGHT, BufferedImage.TYPE_INT_ARGB))), new AimMap.Fold(0, inner(2), List.of())));
+    }
+
+    private static List<AimMap.Spot> inner(int n) {
+        return java.util.stream.IntStream.range(0, n).mapToObj(i -> new AimMap.Spot(0, 0, AimMap.Shape.BOX, 4, List.of(solid(66, 0xFF000000 | i)))).toList();
+    }
+
+    /** Fold 0: seven in three rows, so three columns, the last of one. */
+    @Test
+    void anOpenFoldMakesRoomToItsLeft() {
+        AimMap m = map("m", 0);
+        assertEquals(3 * AimMap.FOLD_STEP, m.folds().get(0).width());
+        assertArrayEquals(new double[]{100, -200}, m.place(1, 0));
+        assertArrayEquals(new double[]{-3 * AimMap.FOLD_STEP, 0}, m.place(0, 0));
+        assertArrayEquals(new double[]{100 - AimMap.FOLD_GAP, -200 - AimMap.FOLD_STEP}, m.place(3, 0));
+        assertArrayEquals(new double[]{100 - AimMap.FOLD_GAP - 2 * AimMap.FOLD_STEP, -200}, m.place(9, 0));
+        assertEquals(10, m.count(0));
+        assertEquals(9, m.pick(100 - AimMap.FOLD_GAP - 2 * AimMap.FOLD_STEP, -200, 0));
+        assertEquals(1, m.pick(100, -200, 0));
+        assertEquals(3 * AimMap.FOLD_STEP, m.slides(0, 1));
+        assertEquals(0, m.slides(1, 0));
     }
 
     private static final Aims AIMS = aims();
@@ -59,8 +80,12 @@ class AimsTest {
             assertEquals(a.number(), b.number());
             assertEquals(a.backdrop(), b.backdrop());
             assertArrayEquals(a.glyphs(), b.glyphs());
+            assertArrayEquals(a.inner(), b.inner());
+            assertArrayEquals(a.counts(), b.counts());
         }
         assertNotEquals(map("b", 0x202020).print(), map("b", 0x202021).print());
+        assertEquals(map("b", 0x202020).shape(), map("b", 0x202021).shape(), "only a drawing changed");
+        assertNotEquals(map("a", 0x202020).shape(), map("b", 0x202020).shape());
     }
 
     @Test

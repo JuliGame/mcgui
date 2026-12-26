@@ -54,6 +54,18 @@ public interface View {
     /** For an {@link AimContent}: turns the player so that they aim at spot [spot]. */
     default void aimAt(int spot) {}
 
+    /**
+     * For an {@link AimContent}: opens fold [fold] of its map ({@link AimMap#folds}; -1 for none) in place of the one open, at
+     * once for {@link AimContent#aimed}. The rest makes room over a few ticks, that fold's spot staying where it is in the
+     * window. Its spots are numbered on from the map's own. Another map comes with none open. Server thread.
+     */
+    default void unfold(int fold) {}
+
+    /** The fold open now, -1 for none. */
+    default int unfolded() {
+        return -1;
+    }
+
     boolean open();
 
     void close();
