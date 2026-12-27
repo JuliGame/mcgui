@@ -152,6 +152,11 @@ public final class Views implements Listener {
     /** How far a client-placed view may move the player's eye up or down to find room to hold them, in blocks. */
     private static final double CLIENT_MAX_LIFT = 1.5;
     /**
+     * Ticks for the client's eye to glide to a smaller player's height ({@code Camera.tick} halves what is left each tick):
+     * from 1.1 blocks off, 14 bring it inside the shader's tolerance (0.0001), and a few more for an uneven connection.
+     */
+    private static final int SHRINK_TICKS = 18;
+    /**
      * How far ahead of the camera a view's notice for shaders not the pack's hangs (blocks): inside the camera's own
      * block or the next, so even a view whose picture is in the ground has nothing between it and the eye.
      */
@@ -294,6 +299,8 @@ public final class Views implements Listener {
         /** Where the players' pack has a map, or null. */
         java.util.function.Function<AimMap, Aims.Placed> maps;
         final int openedAt, deadline;
+        /** The tick a player made smaller for the view has their eye at its height (see ViewFit); 0 for none. */
+        int shrunkBy;
         final int pointerId;
         /** Written under the view's lock on the netty thread as the mouse moves, read by the server thread. */
         volatile double cursorX, cursorY;
@@ -622,14 +629,29 @@ public final class Views implements Listener {
         // spot by the player's own eye where they can be held (see clientEye). Without one, the server pointer. An
         // overlay with nowhere to hold the player has the server's too (the world shows live round it, still): a
         // client-placed pointer turns the player's own camera, and only a kept world does not turn with it.
-        if (!keeps && settings.clientPointer && !options.overlay()) eye = clientEye(player, wall.facing);
+        double shrink = 1;
+        if (!keeps && settings.clientPointer && !options.overlay()) {
+            int[] own = {player.getEyeLocation().getBlockX(), player.getEyeLocation().getBlockZ()};
+            eye = clientEye(player, wall.facing, own, 1);
+            // Only a map has nothing to fall back on: any other view gets the server's pointer at once instead.
+            if (eye == null && content instanceof AimContent) {
+                fit:
+                for (double size : ViewFit.sizes(player.getLocation().getY(), scaleOf(player))) {
+                    for (int[] column : ViewFit.columns(player.getBoundingBox(), own)) {
+                        eye = clientEye(player, wall.facing, column, size);
+                        shrink = size;
+                        if (eye != null) break fit;
+                    }
+                }
+            }
+        }
         if (settings.clientPointer && eye == null) debug("no room to hold " + player.getName() + " still, or no overlay chain: the server places their pointer");
         boolean clientPointer = eye != null;
         Location seat = null;
         if (clientPointer) {
             eye.setYaw(cam.getYaw());
             cam = eye;
-            seat = cam.clone().subtract(0, standingEyeHeight(player), 0);
+            seat = cam.clone().subtract(0, 1.62f * (float) (scaleOf(player) * shrink), 0);
         }
         if (content instanceof AimContent) {
             if (canvas.cols() != AimContent.COLS || canvas.rows() != AimContent.ROWS) throw new IllegalArgumentException("an AimContent is 16 by 9 maps");
@@ -748,6 +770,12 @@ public final class Views implements Listener {
             view.pieces = new AimPieces(scene, at, aimsFrom(view), view.cards);
         }
         views.put(player.getUniqueId(), view);
+        if (shrink < 1) {
+            // Before it shows: their client glides its eye to the new height, and is on the flag only once there.
+            Platform.addTransient(player.getAttribute(Attribute.SCALE), new AttributeModifier(seatKey, shrink - 1,
+                    AttributeModifier.Operation.MULTIPLY_SCALAR_1, org.bukkit.inventory.EquipmentSlotGroup.ANY));
+            view.shrunkBy = Platform.tick() + SHRINK_TICKS;
+        }
         if (view.pieces != null) view.lookAt(aimed.start());
         if (trace != null) trace.view(view, keeps ? "overlay" : options.overlay() ? "overlay, world live round it" : "fullscreen");
         waiting.add(view);
@@ -854,17 +882,18 @@ public final class Views implements Listener {
      * their whole standing box is clear of every collision, or their client would crouch them (which
      * moves the eye) or push them out sideways ({@code Player.updatePlayerPose},
      * {@code LocalPlayer.moveTowardsClosestSpace}); and (3) no lava touches it. Water may: a flying
-     * player is not pushed by it (see hold).
+     * player is not pushed by it (see hold). [column]: the block's x and z; [shrink]: how much of their size they have
+     * (see {@link ViewFit#sizes}).
      */
-    private static Location clientEye(Player player, BlockFace facing) {
+    private static Location clientEye(Player player, BlockFace facing, int[] column, double shrink) {
         Location at = player.getEyeLocation();
         World world = at.getWorld();
-        int bx = at.getBlockX(), bz = at.getBlockZ(), from = at.getBlockY();
+        int bx = column[0], bz = column[1], from = at.getBlockY();
         double x = bx + 0.5, z = bz + 0.5;
         if (facing.getModX() != 0) x += Shaders.FLAG_PHASE;
         else z += Shaders.FLAG_PHASE;
-        float scale = scaleOf(player);
-        double eyeHeight = standingEyeHeight(player);
+        float scale = (float) (scaleOf(player) * shrink);
+        double eyeHeight = 1.62f * scale;
         // As the client makes a player's box (EntityDimensions.makeBoundingBox), less the 1e-7 it allows when testing a pose.
         double half = 0.6f * scale / 2.0f - 1e-7, height = 1.8f * scale;
         List<Integer> rows = new ArrayList<>();
@@ -1141,6 +1170,7 @@ public final class Views implements Listener {
                 return false;
             }
         }
+        if (now < v.shrunkBy) return false;
         if (now < v.deadline && !sender.delivered(v.player, v.wall)) return false;
         OpenTrace.Open trace = OpenTrace.of(v.player);
         if (trace != null && trace.of(v)) trace.mark(OpenTrace.Open.DELIVERED);
@@ -1511,6 +1541,8 @@ public final class Views implements Listener {
 
     /** Takes {@link #hold}'s modifiers off [player], by key: nothing happens to an attribute without one. */
     private void removeModifiers(Player player) {
+        AttributeInstance size = player.getAttribute(Attribute.SCALE);
+        if (size != null) Platform.removeModifier(size, seatKey);
         for (Attribute a : HELD) {
             AttributeInstance attr = player.getAttribute(a);
             if (attr != null) Platform.removeModifier(attr, seatKey);
