@@ -967,6 +967,14 @@ public final class Shaders {
                 return vec4(ndc * c.w, c.z, c.w);
             }
 
+            // How much of the window a view of [grid] maps takes each way, keeping its own shape: 1 the way it fills. An
+            // overlay (flag 1) covers the window whatever its shape.
+            vec2 mcb_fit(vec2 grid) {
+                if (mcb_flag_axis() == 1) return vec2(1.0);
+                float shape = (grid.x / grid.y) / (ScreenSize.x / ScreenSize.y);
+                return min(vec2(shape, 1.0 / shape), vec2(1.0));
+            }
+
             // Where the pointer the seated player's client places itself is on a view [size] pixels big: the
             // view's centre plus [speed] (pixels per degree of turn) times how far the camera has turned from
             // [ahead] (the axis towards the view), held inside the view. The server works the cursor out the
@@ -1098,7 +1106,7 @@ public final class Shaders {
                     } else if (mcbRgb.r == @PC@ && mcbRgb.g > 0 && mcbRgb.b > 0) {
                         // The pointer this client places itself, from where the camera looks.
                         mcbPointer = 2;
-                        gl_Position = mcb_flat(mcb_client_pointer(vec2(mcbRgb.gb) * 128.0));
+                        gl_Position = mcb_flat(mcb_client_pointer(vec2(mcbRgb.gb) * 128.0) * mcb_fit(vec2(mcbRgb.gb)));
                     } else if (mcbMap == 3) {
                         // Their own view: each map carries its view's columns and rows and its own column and
                         // row, and goes to its place in the window by those and its corner (the map quad's
@@ -1114,8 +1122,14 @@ public final class Shaders {
                             gl_Position = mcb_flat(vec2(-1.0) + vec2(mcbUv.x * 8.0, (1.0 - mcbUv.y) * 2.0) / ScreenSize);
                         } else {
                             if (mcb_flag_axis() == 1) mcbKind = 6;
-                            vec2 mcbAt = (mcbTile + mcbUv) / mcbViewGrid;
-                            gl_Position = mcb_flat(vec2(mcbAt.x * 2.0 - 1.0, 1.0 - mcbAt.y * 2.0));
+                            // The picture keeps its shape. In a window of another one the maps at its edge reach on
+                            // to the window's, their texture coordinates past the map's: text.fsh's margin.
+                            vec2 mcbFit = mcb_fit(mcbViewGrid);
+                            vec2 mcbMargin = (1.0 / mcbFit - 1.0) * 0.5 * mcbViewGrid;
+                            vec2 mcbMore = mcbMargin * (step(mcbViewGrid - 1.5, mcbTile) * mcbUv - step(mcbTile, vec2(0.5)) * (1.0 - mcbUv));
+                            texCoord0 += mcbMore * 128.0 / vec2(textureSize(Sampler0, 0));
+                            vec2 mcbAt = (mcbTile + mcbUv + mcbMore) / mcbViewGrid;
+                            gl_Position = mcb_flat(vec2(mcbAt.x * 2.0 - 1.0, 1.0 - mcbAt.y * 2.0) * mcbFit);
                         }
                     } else if (mcbMap == 7) {
                         // A hover layer (Palette.markLayer): placed by the canvas pixel its third row starts at, 128
@@ -1128,15 +1142,15 @@ public final class Shaders {
                             mcbPriority = (mcbFlags >> 2) + 1;
                             vec2 mcbOrigin = vec2(mcb_layer_edge(2, 1), mcb_layer_edge(14, 0) - 2.0);
                             vec2 mcbAt = (mcbOrigin + mcbUv * 128.0) / (mcbViewGrid * 128.0);
-                            gl_Position = mcb_flat(vec2(mcbAt.x * 2.0 - 1.0, 1.0 - mcbAt.y * 2.0));
+                            gl_Position = mcb_flat(vec2(mcbAt.x * 2.0 - 1.0, 1.0 - mcbAt.y * 2.0) * mcb_fit(mcbViewGrid));
                         }
                     }
-                    // Both fill the window whatever its shape and whatever the player's FOV. The picture is centred
+                    // Both fill the window, but for mcb_fit's margins, whatever the player's FOV. The picture is centred
                     // on the camera's axis and square to it, so how far a vertex is from that axis, in blocks, as a
                     // fraction of half the picture's size, is where it goes in the window.
                     if (mcbGrid.x > 0.0 && mcbGrid.y > 0.0) {
                         vec2 mcbBlocks = gl_Position.xy / vec2(ProjMat[0][0], ProjMat[1][1]);
-                        gl_Position.xy = mcbBlocks / (mcbGrid * 0.5) * gl_Position.w;
+                        gl_Position.xy = mcbBlocks / (mcbGrid * 0.5) * mcb_fit(mcbGrid) * gl_Position.w;
                     }
                 }
                 // A hover layer not shown, or not seated: every vertex behind the far plane, so it draws no pixel.
@@ -1474,7 +1488,10 @@ public final class Shaders {
                     // data: there, and wherever it is transparent, the view under it shows.
                     if (mcbMap == 7 && (mcbPriority == 0 || mcbTex.y < 2.0)) discard;
                     // A screen emits its own light: no lightmap, tint or fog, so colours are exact day and night.
-                    vec4 mcbPicture = mcb_sample(mcbTex, mcbFootprint, mcb_info(mcbMap), mcbMap != 7 && mcbFill);
+                    // Past the picture's edge (text.vsh's mcb_fit) is a margin: the edge carried on, dark.
+                    bool mcbOutside = mcbMap == 3 && any(greaterThan(abs(mcbTex - 64.0), vec2(64.02)));
+                    vec4 mcbPicture = mcb_sample(mcbOutside ? clamp(mcbTex, vec2(0.0), vec2(127.9)) : mcbTex, mcbFootprint, mcb_info(mcbMap), mcbMap != 7 && mcbFill);
+                    if (mcbOutside) mcbPicture.rgb *= 0.35;
                     // An overlay's panel (6) is there or not, never blended with the world behind it: round it the
                     // post effect shows the world as it was, tinted there. A hover layer likewise over its view.
                     if (mcbMap >= 6) mcbPicture = mcbPicture.a < 0.5 ? vec4(0.0) : vec4(mcbPicture.rgb, 1.0);
