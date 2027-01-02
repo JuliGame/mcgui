@@ -1490,7 +1490,9 @@ public final class Shaders {
                     // A screen emits its own light: no lightmap, tint or fog, so colours are exact day and night.
                     // Past the picture's edge (text.vsh's mcb_fit) is a margin: the edge carried on, dark.
                     bool mcbOutside = mcbMap == 3 && any(greaterThan(abs(mcbTex - 64.0), vec2(64.02)));
-                    vec4 mcbPicture = mcb_sample(mcbOutside ? clamp(mcbTex, vec2(0.0), vec2(127.9)) : mcbTex, mcbFootprint, mcb_info(mcbMap), mcbMap != 7 && mcbFill);
+                    // A view is square to the window and still, so half the footprint keeps its text sharp without the
+                    // shimmer a wall seen from the side or walking would get.
+                    vec4 mcbPicture = mcb_sample(mcbOutside ? clamp(mcbTex, vec2(0.0), vec2(127.9)) : mcbTex, mcbMap >= 3 ? mcbFootprint * 0.5 : mcbFootprint, mcb_info(mcbMap), mcbMap != 7 && mcbFill);
                     if (mcbOutside) mcbPicture.rgb *= 0.35;
                     // An overlay's panel (6) is there or not, never blended with the world behind it: round it the
                     // post effect shows the world as it was, tinted there. A hover layer likewise over its view.
